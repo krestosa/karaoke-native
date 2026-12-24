@@ -1,0 +1,44 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+namespace Karaoke;
+
+internal sealed class Engine : IDisposable
+{
+    private IntPtr handle = karaoke_new();
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_new();
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern void karaoke_free(IntPtr p);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern void karaoke_string_free(IntPtr p);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_snapshot(IntPtr p);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_pc(IntPtr p,int on);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_lan(IntPtr p,int on);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_controls(IntPtr p,ulong id,float gain,float noise,float threshold);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern void karaoke_fast(IntPtr p,int on);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_devices(IntPtr p,int refresh);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_select(IntPtr p,nuint i,nuint o);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_qr(IntPtr p);
+    static readonly JsonSerializerOptions Json = new(){PropertyNameCaseInsensitive=true};
+    static T Read<T>(IntPtr p){try{return JsonSerializer.Deserialize<T>(Marshal.PtrToStringUTF8(p)!,Json)!;}finally{karaoke_string_free(p);}}
+    public Snapshot Snapshot()=>Read<Snapshot>(karaoke_snapshot(handle));
+    public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
+    public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
+    public Result Set(Mic mic)=>Read<Result>(karaoke_controls(handle,mic.Id,mic.Gain,mic.Noise,mic.Threshold));
+    public void Fast(bool on)=>karaoke_fast(handle,on?1:0);
+    public Devices Devices(bool refresh=false)=>Read<Devices>(karaoke_devices(handle,refresh?1:0));
+    public Result Select(int input,int output)=>Read<Result>(karaoke_select(handle,(nuint)input,(nuint)output));
+    public Qr Qr()=>Read<Qr>(karaoke_qr(handle));
+    public void Dispose(){if(handle!=IntPtr.Zero){karaoke_free(handle);handle=IntPtr.Zero;}}
+}
+internal sealed class Result { public bool Ok{get;set;} public string? Error{get;set;} }
+internal sealed class Mic
+{
+    public ulong Id{get;set;} public string Name{get;set;}=""; public bool Active{get;set;}
+    public float Gain{get;set;} public float Noise{get;set;} public float Threshold{get;set;}
+    public float Raw{get;set;} public float Filtered{get;set;}
+}
+internal sealed class Snapshot
+{
+    public Mic[] Sources{get;set;}=[];public bool Pc{get;set;}public bool Lan{get;set;}
+    public float[] Wave{get;set;}=[];public Dictionary<string,ulong> Metrics{get;set;}=new();public bool Error{get;set;}
+}
+internal sealed class Devices { public string[] Inputs{get;set;}=[];public string[] Outputs{get;set;}=[];public int Input{get;set;}public int Output{get;set;} }
+internal sealed class Qr {public int Size{get;set;}public string Bits{get;set;}="";public string Url{get;set;}="";public string? Error{get;set;}}

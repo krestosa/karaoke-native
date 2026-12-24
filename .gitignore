@@ -11,3 +11,8 @@
 .env.*
 Thumbs.db
 .DS_Store
+/ui/bin/
+/ui/obj/
+/ui/.vs/
+/ui/publish/
+/ui/*.user

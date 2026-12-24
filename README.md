@@ -1,12 +1,12 @@
-# Karaoke Native 0.10
+# Karaoke Native 0.11
 
-Monitor de micrófonos portátil para Windows 11 x64. Un único Karaoke.exe, Rust/egui, WASAPI, RNNoise integrado, Mica real mediante DWM y ventana flotante para DeskPilot. La interfaz de escritorio recrea geometría y estados de controles WinUI 3; no requiere Windows App SDK, WebView, ni runtimes de terceros.
+Monitor de micrófonos para Windows 11 x64. La interfaz distribuida usa WinUI 3 real (Windows App SDK 1.8, .NET 8) y una biblioteca Rust con WASAPI, RNNoise y servidor LAN. Karaoke.exe es un único archivo distribuible autocontenido: el runtime se extrae automáticamente al primer arranque, sin instalador.
 
 ## Uso
-- Activá PC para escuchar el micrófono local. Ajustes permite elegir dispositivos con los streams detenidos.
-- En Wi-Fi, activá servidor local y escaneá el QR con Chrome actualizado (Chromium 147+ para WebSocket Local Network Access).
+- Activá el botón circular central para escuchar el micrófono local. El engranaje permite elegir dispositivos con los streams detenidos.
+- Pulsá el icono QR para activar el servidor local y escaneá el código con Chrome actualizado (Chromium 147+ para WebSocket Local Network Access).
 - Abrí la página HTTPS, pulsá Activar micrófono y permití micrófono y acceso a la red local. PC y teléfonos deben estar en la misma red privada de confianza.
-- Hasta cuatro teléfonos, además de la entrada PC. Cuando ambos modos están activos el visualizador corresponde a PC.
+- Hasta cuatro teléfonos, además de la entrada PC. El visualizador combina los niveles de actividad local y Wi-Fi; el mezclador muestra los niveles de cada fuente.
 - La página requiere Internet al cargar desde GitHub Pages. El audio se transmite directamente por LAN; no va a GitHub. No se garantiza compatibilidad con Safari ni navegadores antiguos.
 
 ## Redes y seguridad
@@ -16,13 +16,13 @@ Sin certificados locales, APK ni Android SDK. No se alteran firewall, router ni 
 
 PCM mono 48 kHz sin compresión, bloques de 10 ms. AudioWorklet conectado directamente a un Web Worker por MessageChannel: transporte y cifrado fuera de la interfaz. El servidor mantiene colas acotadas, TCP_NODELAY y temporización multimedia de Windows. Se descarta una cola vencida en lugar de aumentar indefinidamente el retardo. Los indicadores muestran RTT de aplicación, profundidad de las colas del receptor y bloques descartados o ausentes (no latencia acústica de extremo a extremo). La latencia real depende del navegador, Wi-Fi y audio de PC; no se midió físicamente. Supresión RNNoise de intensidad ajustable, con medición de señal antes/después del filtro. El modelo de voz puede afectar notas sostenidas.
 
-## Fuente de diseño Windows
-Referencia MIT de Microsoft WinUI: https://github.com/microsoft/microsoft-ui-xaml/tree/9b135f0e2fc8a41b73e5603ed082be25c0795a37/controls/dev/CommonStyles
-- Button_themeresources.xaml: familias de estados, rellenos y borde de 1 DIP.
-- Slider_themeresources.xaml: track de 4 DIP, pulgar y estados de interacción.
-- CornerRadius_themeresources.xaml: radios de 4 DIP en controles y 8 DIP en overlays.
+## Interfaz nativa
 
-Reimplementación Rust en src/fluent.rs. Segoe UI y marco de ventana del sistema; controles renderizados por egui, no widgets XAML reales. El control de supresión adapta el track para mostrar dos niveles a la vez.
+La ventana se implementa en ui/ con controles XAML de Microsoft: TitleBar, Button, Slider, ToggleSwitch, ComboBox, ContentDialog, Flyout y ScrollViewer. MicaBackdrop nativo, acento del sistema y estados de interacción del tema. El visualizador se dibuja con formas XAML y reloj fijo, sin panel ni marcador vertical. La ventana inicia en 410 × 325 DIP, flotante, redimensionable; la marca WS_EX_TOOLWINDOW permite a DeskPilot excluirla del mosaico. Configuración y mezcla son flyouts; el QR usa un diálogo modal. Cada fuente tiene volumen, RNNoise y umbral separados. Se eliminó la antigua interfaz egui del ejecutable Rust; éste queda como banco de pruebas de consola.
+
+## Compilación de la aplicación
+
+Requiere Rust MSVC y .NET SDK 8 en la máquina de desarrollo. Ejecutar build.ps1 desde el repositorio, que compila el motor y publica el único EXE en target/winui-publish/Karaoke.exe. La aplicación no requiere instalar .NET ni Windows App SDK; el runtime autocontenido extrae sus dependencias al directorio de extracción administrado por .NET. No se usa WebView.
 
 ## Pruebas
 cargo fmt --check
@@ -46,3 +46,7 @@ IAudioClient3::GetSharedModeEnginePeriod: entrada y salida predeterminadas a 48 
 El deslizador principal ahora ajusta un umbral de RMS en dBFS (ventanas de 5 ms, el extremo izquierdo lo desactiva). Cada ventana por debajo del umbral se silencia exactamente; no hay hold que permita que continúe el fondo cuando se cierra. La entrada y salida muestran el mayor RMS de las ventanas procesadas en el último intervalo, antes de la ganancia de escucha; en LAN el mayor RMS entre los micrófonos. La puerta se aplica por micrófono antes de mezclar. El deslizador RNNoise es independiente; su valor inicial es 65% y el umbral inicial es -42 dBFS. No se puede garantizar suprimir voces o ruidos que superen el umbral, y el RNNoise puede afectar canto sostenido. Cuando RNNoise y umbral están desactivados, la ruta DSP es inmediata; el umbral agrega hasta una ventana de 5 ms en la ruta PC directa y el modelo neural conserva su ventana.
 
 El receptor ahora produce audio según la ocupación de la cola consumida por WASAPI; no usa un reloj de reproducción de red independiente. El jitter adaptativo disminuye su objetivo gradualmente al estabilizarse la red y reduce el exceso sostenido. La opción Priorizar baja latencia limita el objetivo a 2–3 bloques de 10 ms y la cola por micrófono a 4 bloques (hasta 3 antes de reproducir), descartando audio atrasado. En pruebas de aproximadamente 11 s con Moto G84: estable, 1110 bloques recibidos, 1 ausente + 1 descartado, sin underruns de salida, RTT 9 ms, cola LAN+salida observada en el móvil 89 ms; baja latencia, 1113 bloques recibidos, 10 ausentes + 23 descartados, sin underruns, RTT 9 ms, cola combinada 39 ms. No son medidas acústicas ni garantías de rendimiento. Para probar baja latencia: añadir fast como cuarto argumento del script phone-smoke.mjs. Para comprobar el umbral de PC: --audio-test-gate. El test --lan-test incluye comprobación de cierre y reapertura por umbral real.
+
+## Migración 0.11
+
+Los IDs de fuentes Wi-Fi son únicos por sesión y las entradas se eliminan al desconectarse; la UI actualiza el mezclador horizontal. El motor expone una ABI C de propiedad explícita y se usa desde el dispatcher WinUI. El botón central activa/desactiva el micrófono de PC; el botón QR inicia la recepción Wi-Fi y el diálogo permite detenerla. Las pruebas LAN verifican independencia de ganancia y puerta de ruido entre cuatro fuentes. La latencia del transporte no cambia por la migración de interfaz.

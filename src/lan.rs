@@ -11,7 +11,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -84,6 +84,23 @@ struct Packet {
     samples: Vec<i16>,
     arrived: Instant,
 }
+pub struct Source {
+    pub metrics: Metrics,
+    pub customized: AtomicBool,
+}
+pub type Sources = Arc<Mutex<BTreeMap<u64, Arc<Source>>>>;
+impl Source {
+    fn new(m: &Metrics) -> Self {
+        let metrics = Metrics::default();
+        metrics.set_gain(0.2);
+        metrics.noise.store(m.noise.load(Relaxed), Relaxed);
+        metrics.threshold.store(m.threshold.load(Relaxed), Relaxed);
+        Self {
+            metrics,
+            customized: AtomicBool::new(m.independent_sources.load(Relaxed) != 0),
+        }
+    }
+}
 struct Peer {
     id: u64,
     last: Instant,
@@ -103,6 +120,7 @@ struct Peer {
     adjust_at: Instant,
     excess_ticks: u32,
     low_latency: bool,
+    source: Option<Arc<Source>>,
 }
 impl Peer {
     fn new(p: &Packet) -> Self {
@@ -125,6 +143,7 @@ impl Peer {
             adjust_at: p.arrived,
             excess_ticks: 0,
             low_latency: false,
+            source: None,
         }
     }
     fn set_low_latency(&mut self, low: bool) {
@@ -286,6 +305,7 @@ fn network(
     m: Arc<Metrics>,
     mut out: HeapProducer<f32>,
     mut history: HeapProducer<f32>,
+    sources: Sources,
 ) {
     let _timing = RealtimeTiming::new();
     let mut peers: Vec<Peer> = Vec::new();
@@ -310,7 +330,13 @@ fn network(
                 if peers.len() >= MAX_PEERS {
                     continue;
                 }
-                peers.push(Peer::new(&p));
+                let mut peer = Peer::new(&p);
+                let source = Arc::new(Source::new(&m));
+                if let Ok(mut map) = sources.lock() {
+                    map.insert(p.id, source.clone());
+                }
+                peer.source = Some(source);
+                peers.push(peer);
                 peers.last_mut().unwrap()
             };
             peer.set_low_latency(m.low_latency.load(Relaxed) != 0);
@@ -323,7 +349,15 @@ fn network(
             }
         }
         let now = Instant::now();
-        peers.retain(|p| now.saturating_duration_since(p.last) < Duration::from_secs(2));
+        peers.retain(|p| {
+            let keep = now.saturating_duration_since(p.last) < Duration::from_secs(2);
+            if !keep {
+                if let Ok(mut map) = sources.lock() {
+                    map.remove(&p.id);
+                }
+            }
+            keep
+        });
         count.store(peers.len(), Relaxed);
         // Drive production from the WASAPI consumption clock, not an independent
         // wall timer. Keep one callback plus half a block ready; never free-run.
@@ -340,9 +374,29 @@ fn network(
             let mut active = 0usize;
             for p in &mut peers {
                 p.set_low_latency(m.low_latency.load(Relaxed) != 0);
-                if let Some(valid) = p.tick(strength, threshold, &mut raw, &mut filtered) {
+                let source = p.source.clone();
+                let controls = source.as_ref().filter(|s| s.customized.load(Relaxed));
+                let strength =
+                    controls.map_or(strength, |s| f32::from_bits(s.metrics.noise.load(Relaxed)));
+                let threshold = controls.map_or(threshold, |s| {
+                    f32::from_bits(s.metrics.threshold.load(Relaxed))
+                });
+                let gain = controls.map_or(1., |s| f32::from_bits(s.metrics.gain.load(Relaxed)));
+                let mut a_frame = [0.; FRAME];
+                let mut b_frame = [0.; FRAME];
+                if let Some(valid) = p.tick(strength, threshold, &mut a_frame, &mut b_frame) {
+                    for i in 0..FRAME {
+                        raw[i] += a_frame[i];
+                        filtered[i] += b_frame[i] * gain;
+                    }
                     active += 1;
                     let (a, b, open) = p.denoise.gate_levels();
+                    if let Some(s) = source.as_ref() {
+                        s.metrics.gate_input.store(a.to_bits(), Relaxed);
+                        s.metrics.gate_output.store(b.to_bits(), Relaxed);
+                        s.metrics.filtered_rms.store((b * gain).to_bits(), Relaxed);
+                        s.metrics.gate_open.store(open as u32, Relaxed);
+                    }
                     gate_raw = gate_raw.max(a);
                     gate_out = gate_out.max(b);
                     gate_open |= open;
@@ -352,6 +406,11 @@ fn network(
                     } else {
                         m.played.fetch_add(1, Relaxed);
                     }
+                } else if let Some(s) = source.as_ref() {
+                    s.metrics.gate_input.store(0, Relaxed);
+                    s.metrics.gate_output.store(0, Relaxed);
+                    s.metrics.filtered_rms.store(0, Relaxed);
+                    s.metrics.gate_open.store(0, Relaxed);
                 }
             }
             m.gate_input.store(gate_raw.to_bits(), Relaxed);
@@ -550,6 +609,7 @@ pub struct Lan {
     pub history: HeapConsumer<f32>,
     pub url: String,
     pub peers: Arc<AtomicUsize>,
+    pub sources: Sources,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
@@ -584,7 +644,9 @@ impl Lan {
         let peers = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::sync_channel(64);
         let (s, c, m) = (stop.clone(), peers.clone(), output.metrics.clone());
-        let worker = thread::spawn(move || network(rx, s, c, m, p, visual));
+        let sources: Sources = Arc::new(Mutex::new(BTreeMap::new()));
+        let registry = sources.clone();
+        let worker = thread::spawn(move || network(rx, s, c, m, p, visual, registry));
         let state = Shared {
             stop: stop.clone(),
             key,
@@ -632,6 +694,7 @@ impl Lan {
             history,
             url,
             peers,
+            sources,
             stop,
             worker: Some(worker),
             server: Some(server),
@@ -847,6 +910,50 @@ pub fn loopback_test() -> Result<(), String> {
             "LAN_GATE threshold={threshold} input={gate_input} output={gate_out} open={gate_open}"
         );
     }
+    // Distinct per-source controls: one source gated, one source at 0 volume,
+    // one source bypassed. Confirm actual independently computed levels.
+    {
+        let map = lan.sources.lock().unwrap();
+        if map.len() != 4 {
+            return Err("source registry mismatch".into());
+        }
+        for (index, source) in map.values().enumerate() {
+            let m = &source.metrics;
+            m.set_gain(if index == 1 { 0. } else { 0.5 });
+            m.noise.store(0f32.to_bits(), Relaxed);
+            m.threshold.store(
+                (if index == 0 { 0.2f32 } else { 0.001f32 }).to_bits(),
+                Relaxed,
+            );
+            source.customized.store(true, Relaxed);
+        }
+    }
+    for seq in 140u32..180 {
+        for (ws, n) in &mut sockets {
+            let mut msg = seq.to_be_bytes().to_vec();
+            msg.extend(encrypt(&c, n, seq, &[5; 960]));
+            ws.send(Message::binary(msg)).map_err(|e| e.to_string())?;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let map = lan.sources.lock().unwrap();
+        for (index, source) in map.values().enumerate() {
+            let m = &source.metrics;
+            let a = f32::from_bits(m.gate_input.load(Relaxed));
+            let b = f32::from_bits(m.gate_output.load(Relaxed));
+            let post = f32::from_bits(m.filtered_rms.load(Relaxed));
+            if a <= 0.
+                || (index == 0 && b != 0.)
+                || (index != 0 && b <= 0.)
+                || (index <= 1 && post != 0.)
+                || (index >= 2 && (post - b * 0.5).abs() > 1e-6)
+            {
+                return Err(format!("source {index}: raw={a} filtered={b}"));
+            }
+        }
+    }
+    println!("Independent source controls: verified for four sources");
     let host = host.to_owned();
     drop(lan);
     if TcpStream::connect(host).is_ok() {

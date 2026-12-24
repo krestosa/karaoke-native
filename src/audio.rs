@@ -33,6 +33,7 @@ pub struct Metrics {
     pub output_queue: AtomicU32,
     pub output_quantum: AtomicU32,
     pub low_latency: AtomicU32,
+    pub independent_sources: AtomicU32,
 }
 impl Metrics {
     pub fn set_gain(&self, v: f32) {
