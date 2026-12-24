@@ -118,10 +118,108 @@ impl Denoiser {
 // The zero-strength monitor is sample-direct. The model runs in the background
 // so switching to the neural filter does not start from uninitialized state.
 // Changes latch at frame boundaries; enabling RNNoise changes the timeline.
+pub const GATE_FRAME: usize = 240;
+
+// Exact RMS gate, in the same dBFS units as the UI. Below threshold the
+// entire 5 ms window is muted, including the release; no hidden hold or floor.
+pub struct NoiseGate {
+    raw: [f32; GATE_FRAME],
+    wet: [f32; GATE_FRAME],
+    len: usize,
+    open: bool,
+    threshold: f32,
+    peak_input: f32,
+    peak_output: f32,
+    any_open: bool,
+    pub input: f32,
+    pub output: f32,
+}
+impl NoiseGate {
+    pub fn new() -> Self {
+        Self {
+            raw: [0.; GATE_FRAME],
+            wet: [0.; GATE_FRAME],
+            len: 0,
+            open: false,
+            threshold: 0.,
+            peak_input: 0.,
+            peak_output: 0.,
+            any_open: false,
+            input: 0.,
+            output: 0.,
+        }
+    }
+    pub fn push(
+        &mut self,
+        raw: f32,
+        wet: f32,
+        threshold: f32,
+        mut emit: impl FnMut(f32, f32),
+    ) -> usize {
+        if self.len == 0 {
+            self.threshold = if threshold.is_finite() {
+                threshold.max(0.)
+            } else {
+                1.
+            };
+        }
+        let bypass = self.threshold == 0.;
+        self.raw[self.len] = raw;
+        self.wet[self.len] = wet;
+        self.len += 1;
+        if bypass {
+            emit(raw, wet);
+        }
+        if self.len != GATE_FRAME {
+            return bypass as usize;
+        }
+        self.len = 0;
+        self.input = (self.raw.iter().map(|x| x * x).sum::<f32>() / GATE_FRAME as f32).sqrt();
+        let open = bypass || self.input >= self.threshold;
+        let mut sum = 0.;
+        for i in 0..GATE_FRAME {
+            let gain = if !open {
+                0.
+            } else if !self.open && !bypass {
+                (i as f32 / 48.).min(1.)
+            } else {
+                1.
+            };
+            let value = self.wet[i] * gain;
+            sum += value * value;
+            if !bypass {
+                emit(self.raw[i], value);
+            }
+        }
+        self.output = (sum / GATE_FRAME as f32).sqrt();
+        self.open = open;
+        self.peak_input = self.peak_input.max(self.input);
+        self.peak_output = self.peak_output.max(self.output);
+        self.any_open |= open;
+        if bypass {
+            1
+        } else {
+            GATE_FRAME
+        }
+    }
+    pub fn take_levels(&mut self) -> (f32, f32, bool) {
+        (
+            std::mem::take(&mut self.peak_input),
+            std::mem::take(&mut self.peak_output),
+            std::mem::take(&mut self.any_open),
+        )
+    }
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 pub struct LiveDsp {
     neural: Denoiser,
     position: usize,
     strength: f32,
+    gate: NoiseGate,
 }
 impl LiveDsp {
     pub fn new() -> Self {
@@ -129,26 +227,69 @@ impl LiveDsp {
             neural: Denoiser::new(),
             position: 0,
             strength: 0.0,
+            gate: NoiseGate::new(),
         }
     }
-    pub fn push(&mut self, s: f32, strength: f32, mut emit: impl FnMut(f32, f32)) -> usize {
-        if self.position == 0 {
-            self.strength = strength.clamp(0.0, 1.0);
+    pub fn gated(
+        &mut self,
+        s: f32,
+        strength: f32,
+        threshold: f32,
+        mut emit: impl FnMut(f32, f32),
+    ) -> usize {
+        let gate = &mut self.gate;
+        let mut count = 0;
+        Self::process(
+            &mut self.neural,
+            &mut self.position,
+            &mut self.strength,
+            s,
+            strength,
+            |a, b| {
+                count += gate.push(a, b, threshold, &mut emit);
+            },
+        );
+        count
+    }
+    pub fn gate_levels(&mut self) -> (f32, f32, bool) {
+        self.gate.take_levels()
+    }
+    #[cfg(test)]
+    pub fn push(&mut self, s: f32, strength: f32, emit: impl FnMut(f32, f32)) -> usize {
+        Self::process(
+            &mut self.neural,
+            &mut self.position,
+            &mut self.strength,
+            s,
+            strength,
+            emit,
+        )
+    }
+    fn process(
+        neural: &mut Denoiser,
+        position: &mut usize,
+        active_strength: &mut f32,
+        s: f32,
+        strength: f32,
+        mut emit: impl FnMut(f32, f32),
+    ) -> usize {
+        if *position == 0 {
+            *active_strength = strength.clamp(0., 1.);
         }
-        let direct = self.strength == 0.0;
+        let direct = *active_strength == 0.;
         let mut produced = 0;
         if direct {
             let s = s.clamp(-1.0, 1.0);
             emit(s, s);
             produced = 1;
         }
-        self.neural.push(s, self.strength, |raw, filtered| {
+        neural.push(s, *active_strength, |raw, filtered| {
             if !direct {
                 emit(raw, filtered);
                 produced += 1;
             }
         });
-        self.position = (self.position + 1) % FRAME;
+        *position = (*position + 1) % FRAME;
         produced
     }
 }
@@ -156,6 +297,52 @@ impl LiveDsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gate_exact_threshold_and_aligned_meter() {
+        let mut gate = NoiseGate::new();
+        let mut out = Vec::new();
+        for level in [0.01, 0.03, 0.005, 0.02, 0.0] {
+            out.clear();
+            for _ in 0..GATE_FRAME {
+                gate.push(level, level, 0.015, |a, b| out.push((a, b)));
+            }
+            assert_eq!(out.len(), GATE_FRAME);
+            assert!((gate.input - level).abs() < 1e-6);
+            assert_eq!(gate.is_open(), level >= 0.015);
+            if level < 0.015 {
+                assert!(out.iter().all(|x| x.1 == 0.));
+                assert_eq!(gate.output, 0.);
+            } else {
+                assert!((out.last().unwrap().1 - level).abs() < 1e-6);
+            }
+        }
+    }
+    #[test]
+    fn gate_disabled_has_no_extra_delay() {
+        let mut gate = NoiseGate::new();
+        for i in 0..GATE_FRAME * 3 {
+            let x = (i % 11) as f32 / 100.;
+            let mut n = 0;
+            assert_eq!(
+                gate.push(x, x, 0., |a, b| {
+                    assert_eq!((a, b), (x, x));
+                    n += 1;
+                }),
+                1
+            );
+            assert_eq!(n, 1);
+        }
+    }
+    #[test]
+    fn gate_neural_path_mutes_noise() {
+        let mut dsp = LiveDsp::new();
+        let mut count = 0;
+        for i in 0..FRAME * 20 {
+            let sample = if i % 2 == 0 { 0.006 } else { -0.006 };
+            count += dsp.gated(sample, 0.8, 0.015, |_, b| assert_eq!(b, 0.));
+        }
+        assert_eq!(count, FRAME * 20);
+    }
     #[test]
     fn direct_monitor_emits_current_sample_without_frame_delay() {
         let mut dsp = LiveDsp::new();

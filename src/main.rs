@@ -112,6 +112,9 @@ struct App {
     output: usize,
     gain: f32,
     noise: f32,
+    threshold: f32,
+    gate_open: bool,
+    low_latency: bool,
     raw: f32,
     filtered: f32,
     settings: bool,
@@ -160,14 +163,32 @@ fn db(v: f32) -> f32 {
 fn meter(v: f32) -> f32 {
     ((db(v) + 60.0) / 60.0).clamp(0.0, 1.0)
 }
-fn noise_control(ui: &mut egui::Ui, strength: &mut f32, raw: f32, filtered: f32) {
+fn threshold_amplitude(value: f32) -> f32 {
+    if value <= 0. {
+        0.
+    } else {
+        10.0f32.powf((value * 60. - 60.) / 20.)
+    }
+}
+fn noise_control(
+    ui: &mut egui::Ui,
+    strength: &mut f32,
+    threshold: &mut f32,
+    raw: f32,
+    filtered: f32,
+    open: bool,
+) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Supresión de ruido").size(14.).strong());
+        ui.label(RichText::new("Umbral de micrófono").size(14.).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{:.0}%", *strength * 100.0))
-                    .color(MUTED)
-                    .size(13.),
+                RichText::new(if *threshold == 0. {
+                    "Desactivado".into()
+                } else {
+                    format!("{:.0} dBFS", *threshold * 60. - 60.)
+                })
+                .color(MUTED)
+                .size(13.),
             );
         });
     });
@@ -176,17 +197,18 @@ fn noise_control(ui: &mut egui::Ui, strength: &mut f32, raw: f32, filtered: f32)
     let track = fluent::track(area, true);
     if r.clicked() || r.dragged() {
         if let Some(pos) = r.interact_pointer_pos() {
-            *strength = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            *threshold =
+                (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * 60.).round() / 60.;
             r.request_focus();
         }
     }
     if r.has_focus() {
         ui.input(|i| {
             if i.key_pressed(egui::Key::ArrowLeft) {
-                *strength = (*strength - 0.05).max(0.0);
+                *threshold = (*threshold - 1. / 60.).max(0.0);
             }
             if i.key_pressed(egui::Key::ArrowRight) {
-                *strength = (*strength + 0.05).min(1.0);
+                *threshold = (*threshold + 1. / 60.).min(1.0);
             }
         });
     }
@@ -209,7 +231,7 @@ fn noise_control(ui: &mut egui::Ui, strength: &mut f32, raw: f32, filtered: f32)
             ACCENT,
         );
     }
-    let center = Pos2::new(x(*strength), track.center().y);
+    let center = Pos2::new(x(*threshold), track.center().y);
     fluent::thumb(p, center, &r);
     ui.horizontal(|ui| {
         ui.label(
@@ -223,19 +245,32 @@ fn noise_control(ui: &mut egui::Ui, strength: &mut f32, raw: f32, filtered: f32)
                 .size(11.),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let reduction = if raw > 0.0001 {
-                (db(raw) - db(filtered)).clamp(0.0, 60.0)
+            let gate_label = if *threshold == 0. {
+                "Desactivado"
+            } else if open {
+                "Abierto"
             } else {
-                0.0
+                "Cerrado"
             };
             ui.label(
-                RichText::new(format!("−{reduction:.0} dB"))
-                    .color(TEXT)
+                RichText::new(gate_label)
+                    .color(if open && *threshold > 0. {
+                        ACCENT
+                    } else {
+                        MUTED
+                    })
                     .size(12.),
             );
         });
     });
-    r.on_hover_text("Arrastrá para ajustar la intensidad. Gris: entrada original. Azul: señal filtrada. Escala de nivel: −60 a 0 dBFS.");
+    r.on_hover_text("Umbral real RMS de 5 ms. Bajo el umbral la salida es cero. Gris: entrada. Azul: salida filtrada. Extremo izquierdo: desactivado.");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Reducción RNNoise").size(13.));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(format!("{:.0}%", *strength * 100.));
+            fluent::slider(ui, strength, 142.);
+        });
+    });
 }
 
 impl App {
@@ -268,7 +303,10 @@ impl App {
             input: 0,
             output: 0,
             gain: 0.2,
-            noise: 0.0,
+            noise: 0.65,
+            threshold: 0.3,
+            gate_open: false,
+            low_latency: false,
             raw: 0.0,
             filtered: 0.0,
             settings: false,
@@ -292,7 +330,13 @@ impl App {
         }
         let i = self.input.checked_sub(1).and_then(|n| self.inputs.get(n));
         let o = self.output.checked_sub(1).and_then(|n| self.outputs.get(n));
-        match audio::Monitor::start(i, o, self.gain, self.noise) {
+        match audio::Monitor::start(
+            i,
+            o,
+            self.gain,
+            self.noise,
+            threshold_amplitude(self.threshold),
+        ) {
             Ok(m) => self.monitor = Some(m),
             Err(e) => self.error = Some(e),
         }
@@ -336,7 +380,12 @@ impl App {
             if ui.button("Activar servidor local").clicked() {
                 self.error = None;
                 let out = self.output.checked_sub(1).and_then(|n| self.outputs.get(n));
-                match lan::Lan::start(out, self.gain, self.noise) {
+                match lan::Lan::start(
+                    out,
+                    self.gain,
+                    self.noise,
+                    threshold_amplitude(self.threshold),
+                ) {
                     Ok(l) => {
                         self.qr = qrcode::QrCode::new(l.url.as_bytes()).ok();
                         self.lan = Some(l);
@@ -391,6 +440,10 @@ impl App {
                 .size(12.),
             );
 
+            ui.checkbox(
+                &mut self.low_latency,
+                "Priorizar baja latencia (puede generar cortes)",
+            );
             if let Some(l) = &self.lan {
                 let m = &l.output.metrics;
                 ui.small(format!(
@@ -457,10 +510,11 @@ impl eframe::App for App {
         }
         if let Some(m) = &mut self.monitor {
             self.history.drain(&mut m.history);
-            let raw = f32::from_bits(m.metrics.raw_rms.load(Relaxed));
-            let filtered = f32::from_bits(m.metrics.filtered_rms.load(Relaxed));
-            self.raw = raw.max(self.raw * 0.88);
-            self.filtered = filtered.max(self.filtered * 0.88);
+            let raw = f32::from_bits(m.metrics.gate_input.load(Relaxed));
+            let filtered = f32::from_bits(m.metrics.gate_output.load(Relaxed));
+            self.raw = raw;
+            self.filtered = filtered;
+            self.gate_open = m.metrics.gate_open.load(Relaxed) != 0;
             if m.metrics.errors.load(Relaxed) > 0 {
                 self.error =
                     Some("El dispositivo de audio dejó de responder. Volvé a iniciarlo.".into());
@@ -477,13 +531,22 @@ impl eframe::App for App {
                 self.error = Some("Error de salida o servidor Wi-Fi".into());
             } else {
                 l.output.metrics.set_gain(self.gain);
+                l.output
+                    .metrics
+                    .low_latency
+                    .store(self.low_latency as u32, Relaxed);
                 l.output.metrics.noise.store(self.noise.to_bits(), Relaxed);
+                l.output
+                    .metrics
+                    .threshold
+                    .store(threshold_amplitude(self.threshold).to_bits(), Relaxed);
                 if self.monitor.is_none() {
                     self.history.drain(&mut l.history);
-                    let raw = f32::from_bits(l.output.metrics.raw_rms.load(Relaxed));
-                    let filtered = f32::from_bits(l.output.metrics.filtered_rms.load(Relaxed));
-                    self.raw = raw.max(self.raw * 0.88);
-                    self.filtered = filtered.max(self.filtered * 0.88);
+                    let raw = f32::from_bits(l.output.metrics.gate_input.load(Relaxed));
+                    let filtered = f32::from_bits(l.output.metrics.gate_output.load(Relaxed));
+                    self.raw = raw;
+                    self.filtered = filtered;
+                    self.gate_open = l.output.metrics.gate_open.load(Relaxed) != 0;
                 } else {
                     while l.history.pop().is_some() {}
                 }
@@ -511,7 +574,7 @@ impl eframe::App for App {
                             self.lan_open = false;
                             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
                                 480.,
-                                if self.settings { 590. } else { 420. },
+                                if self.settings { 640. } else { 460. },
                             )));
                         }
                     });
@@ -532,7 +595,7 @@ impl eframe::App for App {
                         self.settings = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
                             480.,
-                            if self.lan_open { 760. } else { 420. },
+                            if self.lan_open { 800. } else { 460. },
                         )));
                     }
                     ui.label(
@@ -599,11 +662,18 @@ impl eframe::App for App {
                     });
                 });
                 ui.add_space(10.);
-                noise_control(ui, &mut self.noise, self.raw, self.filtered);
+                noise_control(
+                    ui,
+                    &mut self.noise,
+                    &mut self.threshold,
+                    self.raw,
+                    self.filtered,
+                    self.gate_open,
+                );
                 ui.small(if self.noise == 0.0 {
-                    "Directo · filtro desactivado, sin retardo DSP de bloque"
+                    "Directo · sin retardo RNNoise"
                 } else {
-                    "RNNoise activo · bloque de 10 ms + ventana del filtro"
+                    "RNNoise activo · mayor supresión, añade retardo"
                 });
                 if let Some(e) = &self.error {
                     ui.label(
@@ -622,6 +692,9 @@ impl eframe::App for App {
         if let Some(m) = &self.monitor {
             m.metrics.set_gain(self.gain);
             m.metrics.noise.store(self.noise.to_bits(), Relaxed);
+            m.metrics
+                .threshold
+                .store(threshold_amplitude(self.threshold).to_bits(), Relaxed);
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -634,8 +707,10 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    if std::env::args().any(|a| a == "--web-test-server") {
-        if let Err(e) = lan::browser_test_server() {
+    if std::env::args().any(|a| a == "--web-test-server" || a == "--web-test-server-fast") {
+        if let Err(e) =
+            lan::browser_test_server(std::env::args().any(|a| a == "--web-test-server-fast"))
+        {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -648,13 +723,16 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    if std::env::args().any(|a| a == "--audio-test" || a == "--audio-test-direct") {
+    if std::env::args()
+        .any(|a| a == "--audio-test" || a == "--audio-test-direct" || a == "--audio-test-gate")
+    {
+        let gate = std::env::args().any(|a| a == "--audio-test-gate");
         let strength = if std::env::args().any(|a| a == "--audio-test-direct") {
             0.0
         } else {
             1.0
         };
-        match audio::Monitor::start(None, None, 0.0, strength) {
+        match audio::Monitor::start(None, None, 0.0, strength, if gate { 1. } else { 0. }) {
             Ok(mut m) => {
                 std::thread::sleep(Duration::from_millis(1000));
                 let frames = m.metrics.frames.load(Relaxed);
@@ -665,6 +743,17 @@ fn main() -> eframe::Result<()> {
                     bars += 1;
                 }
                 println!("strength={strength} frames={frames} processed={processed} visual_bars={bars} errors={errors} underruns={} dropped={} queue_ms={}",m.metrics.underruns.load(Relaxed),m.metrics.dropped.load(Relaxed),m.metrics.output_queue.load(Relaxed)*1000/48000);
+                if gate {
+                    let raw = f32::from_bits(m.metrics.gate_input.load(Relaxed));
+                    let filtered = f32::from_bits(m.metrics.gate_output.load(Relaxed));
+                    println!(
+                        "GATE_RAW={raw} GATE_OUT={filtered} GATE_OPEN={}",
+                        m.metrics.gate_open.load(Relaxed)
+                    );
+                    if raw == 0. || filtered != 0. || m.metrics.gate_open.load(Relaxed) != 0 {
+                        std::process::exit(1);
+                    }
+                }
                 if frames == 0 || processed == 0 || bars == 0 || errors > 0 {
                     std::process::exit(1);
                 }
@@ -680,8 +769,8 @@ fn main() -> eframe::Result<()> {
         "Karaoke",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([460., 420.])
-                .with_min_inner_size([420., 410.])
+                .with_inner_size([460., 460.])
+                .with_min_inner_size([420., 450.])
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_maximize_button(false)

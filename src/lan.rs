@@ -99,6 +99,10 @@ struct Peer {
     evicted: u64,
     target: usize,
     gap_ms: u32,
+    recent_gap: u32,
+    adjust_at: Instant,
+    excess_ticks: u32,
+    low_latency: bool,
 }
 impl Peer {
     fn new(p: &Packet) -> Self {
@@ -115,8 +119,19 @@ impl Peer {
             last_sample: 0.0,
             discontinuity: true,
             evicted: 0,
-            target: 6,
+            target: 4,
             gap_ms: 0,
+            recent_gap: 0,
+            adjust_at: p.arrived,
+            excess_ticks: 0,
+            low_latency: false,
+        }
+    }
+    fn set_low_latency(&mut self, low: bool) {
+        if self.low_latency != low {
+            self.low_latency = low;
+            self.target = if low { 2 } else { 4 };
+            self.excess_ticks = 0;
         }
     }
     fn accept(&mut self, p: Packet) -> bool {
@@ -131,6 +146,18 @@ impl Peer {
             .min(1000) as u32;
         self.last = p.arrived;
         self.gap_ms = self.gap_ms.max(gap);
+        self.recent_gap = self.recent_gap.max(gap);
+        // A one-off Wi-Fi stall must not permanently increase the playout delay.
+        if p.arrived.saturating_duration_since(self.adjust_at) >= Duration::from_secs(2) {
+            let desired = ((self.recent_gap as usize + 9) / 10 + 1).clamp(3, 12);
+            if desired < self.target {
+                self.target -= 1;
+            } else {
+                self.target = desired;
+            }
+            self.recent_gap = gap;
+            self.adjust_at = p.arrived;
+        }
         if gap > 20 {
             self.target = self.target.max(((gap as usize + 9) / 10 + 1).clamp(3, 12));
         }
@@ -142,7 +169,14 @@ impl Peer {
             self.discontinuity = true;
         }
         self.packets.insert(p.seq, p.samples);
-        let cap = (self.target + 4).clamp(10, 16);
+        if self.low_latency {
+            self.target = self.target.clamp(2, 3);
+        }
+        let cap = if self.low_latency {
+            4
+        } else {
+            (self.target + 4).clamp(7, 16)
+        };
         while self.packets.len() > cap {
             self.packets.pop_first();
             self.evicted += 1;
@@ -158,9 +192,22 @@ impl Peer {
     fn tick(
         &mut self,
         strength: f32,
+        threshold: f32,
         raw: &mut [f32; FRAME],
         filtered: &mut [f32; FRAME],
     ) -> Option<bool> {
+        if self.low_latency {
+            while self.packets.len() > 3 {
+                self.packets.pop_first();
+                self.evicted += 1;
+                self.discontinuity = true;
+            }
+            if let Some((&first, _)) = self.packets.first_key_value() {
+                if first > self.next && self.discontinuity {
+                    self.next = first;
+                }
+            }
+        }
         if !self.started {
             if self.packets.len() < self.target {
                 return None;
@@ -171,6 +218,20 @@ impl Peer {
             self.started = true;
             self.misses = 0;
         }
+        // Trim sustained excess one block at a time, not transient bursts.
+        if self.packets.len() > self.target + 1 {
+            self.excess_ticks += 1;
+        } else {
+            self.excess_ticks = 0;
+        }
+        if self.excess_ticks >= 12 {
+            if self.packets.remove(&self.next).is_some() {
+                self.evicted += 1;
+                self.next = self.next.saturating_add(1);
+                self.discontinuity = true;
+            }
+            self.excess_ticks = 0;
+        }
         let packet = self.packets.remove(&self.next);
         if packet.is_some() {
             self.misses = 0;
@@ -179,7 +240,7 @@ impl Peer {
             self.misses += 1;
             if self.misses >= 1 {
                 self.started = false;
-                self.target = (self.target + 1).min(12);
+                self.target = (self.target + 1).min(if self.low_latency { 3 } else { 12 });
                 self.misses = 0;
             }
         } else {
@@ -205,7 +266,7 @@ impl Peer {
                 .unwrap_or_else(|| previous * (1.0 - (n as f32 / 64.0)).max(0.0));
             self.last_sample = s;
             self.resample.push(s, |x| {
-                self.denoise.push(x, strength, |a, b| {
+                self.denoise.gated(x, strength, threshold, |a, b| {
                     if k < FRAME {
                         raw[k] += a;
                         filtered[k] += b;
@@ -228,8 +289,7 @@ fn network(
 ) {
     let _timing = RealtimeTiming::new();
     let mut peers: Vec<Peer> = Vec::new();
-    let period = Duration::from_millis(10);
-    let mut next_tick = Instant::now();
+
     let mut rms_raw = 0.0;
     let mut rms_filtered = 0.0;
     let mut peak = 0.0f32;
@@ -253,6 +313,7 @@ fn network(
                 peers.push(Peer::new(&p));
                 peers.last_mut().unwrap()
             };
+            peer.set_low_latency(m.low_latency.load(Relaxed) != 0);
             if peer.accept(p) {
                 m.received.fetch_add(1, Relaxed);
                 m.late.fetch_add(std::mem::take(&mut peer.evicted), Relaxed);
@@ -264,18 +325,28 @@ fn network(
         let now = Instant::now();
         peers.retain(|p| now.saturating_duration_since(p.last) < Duration::from_secs(2));
         count.store(peers.len(), Relaxed);
-        if now >= next_tick {
-            if now.duration_since(next_tick) > period * 2 {
-                next_tick = now;
-            }
-            next_tick += period;
+        // Drive production from the WASAPI consumption clock, not an independent
+        // wall timer. Keep one callback plus half a block ready; never free-run.
+        let quantum = m.output_quantum.load(Relaxed) as usize;
+        let desired = (quantum + FRAME / 2).max(FRAME * 3 / 2).min(FRAME * 5);
+        if out.len() < desired {
             let strength = f32::from_bits(m.noise.load(Relaxed)).clamp(0., 1.);
             let mut raw = [0.0; FRAME];
             let mut filtered = [0.0; FRAME];
+            let threshold = f32::from_bits(m.threshold.load(Relaxed));
+            let mut gate_raw = 0.0f32;
+            let mut gate_out = 0.0f32;
+            let mut gate_open = false;
             let mut active = 0usize;
             for p in &mut peers {
-                if let Some(valid) = p.tick(strength, &mut raw, &mut filtered) {
+                p.set_low_latency(m.low_latency.load(Relaxed) != 0);
+                if let Some(valid) = p.tick(strength, threshold, &mut raw, &mut filtered) {
                     active += 1;
+                    let (a, b, open) = p.denoise.gate_levels();
+                    gate_raw = gate_raw.max(a);
+                    gate_out = gate_out.max(b);
+                    gate_open |= open;
+                    m.late.fetch_add(std::mem::take(&mut p.evicted), Relaxed);
                     if !valid {
                         m.missing.fetch_add(1, Relaxed);
                     } else {
@@ -283,6 +354,9 @@ fn network(
                     }
                 }
             }
+            m.gate_input.store(gate_raw.to_bits(), Relaxed);
+            m.gate_output.store(gate_out.to_bits(), Relaxed);
+            m.gate_open.store(gate_open as u32, Relaxed);
             m.jitter_frames.store(
                 peers
                     .iter()
@@ -481,8 +555,13 @@ pub struct Lan {
     server: Option<JoinHandle<()>>,
 }
 impl Lan {
-    pub fn start(output: Option<&cpal::Device>, gain: f32, noise: f32) -> Result<Self, String> {
-        Self::bind(lan_address()?, PORT, output, gain, noise)
+    pub fn start(
+        output: Option<&cpal::Device>,
+        gain: f32,
+        noise: f32,
+        threshold: f32,
+    ) -> Result<Self, String> {
+        Self::bind(lan_address()?, PORT, output, gain, noise, threshold)
     }
     fn bind(
         ip: Ipv4Addr,
@@ -490,12 +569,13 @@ impl Lan {
         output: Option<&cpal::Device>,
         gain: f32,
         noise: f32,
+        threshold: f32,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddrV4::new(ip, port))
             .map_err(|e| format!("Servidor LAN: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let (output, p) = RemoteOutput::start(output, gain, noise)?;
+        let (output, p) = RemoteOutput::start(output, gain, noise, threshold)?;
         let (visual, history) = HeapRb::new(512).split();
         let mut key = [0; 32];
         OsRng.fill_bytes(&mut key);
@@ -603,9 +683,51 @@ mod tests {
         assert!(p.packets.first_key_value().unwrap().0 >= &84);
         assert!(p.evicted >= 84);
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
-        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
+        assert_eq!(p.tick(0., 0., &mut a, &mut b), Some(true));
         assert!(p.next >= 85);
         assert!(!p.accept(mk(1)));
+    }
+    #[test]
+    fn low_latency_keeps_at_most_four_queued_blocks() {
+        let now = Instant::now();
+        let mk = |seq| Packet {
+            id: 1,
+            seq,
+            rate: 48000,
+            samples: vec![2000; FRAME],
+            arrived: now + Duration::from_millis(seq as u64 * 50),
+        };
+        let mut p = Peer::new(&mk(0));
+        p.set_low_latency(true);
+        for i in 0..100 {
+            assert!(p.accept(mk(i)));
+            assert!(p.packets.len() <= 4);
+            assert!(p.target <= 3);
+        }
+        let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
+        assert_eq!(p.tick(0., 0., &mut a, &mut b), Some(true));
+        assert!(p.packets.len() <= 2);
+    }
+    #[test]
+    fn jitter_recovers_after_transient_stall() {
+        let now = Instant::now();
+        let mk = |seq, ms| Packet {
+            id: 1,
+            seq,
+            rate: 48000,
+            samples: vec![2000; FRAME],
+            arrived: now + Duration::from_millis(ms),
+        };
+        let mut p = Peer::new(&mk(0, 0));
+        assert!(p.accept(mk(0, 0)));
+        assert!(p.accept(mk(1, 100)));
+        assert!(p.target >= 10);
+        let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
+        for i in 2..1700u32 {
+            p.accept(mk(i, 100 + i as u64 * 10));
+            p.tick(0., 0., &mut a, &mut b);
+        }
+        assert!(p.target <= 5, "target={}", p.target);
     }
     #[test]
     fn jitter_rejects_replay() {
@@ -623,12 +745,12 @@ mod tests {
         assert!(p.accept(mk(2)));
         assert!(p.accept(mk(1)));
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
-        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
+        assert_eq!(p.tick(0., 0., &mut a, &mut b), Some(true));
         assert!(!p.accept(mk(0)));
     }
 }
 pub fn loopback_test() -> Result<(), String> {
-    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0., 0.)?;
+    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0., 0., 0.)?;
     let (_, fragment) = lan.url.split_once('#').ok_or("URL")?;
     let (host, key) = fragment
         .strip_prefix("host=")
@@ -694,6 +816,37 @@ pub fn loopback_test() -> Result<(), String> {
     if count != 4 || errors != 0 || max == 0. {
         return Err(format!("peers={count} errors={errors} max={max}"));
     }
+    // Test threshold through the actual LAN mixing path, not only the DSP unit.
+    for (threshold, expected_open) in [(0.2f32, false), (0.001f32, true)] {
+        lan.output
+            .metrics
+            .threshold
+            .store(threshold.to_bits(), Relaxed);
+        let first: u32 = if expected_open { 100 } else { 60 };
+        for seq in first..first + 40 {
+            for (ws, n) in &mut sockets {
+                let mut msg = seq.to_be_bytes().to_vec();
+                msg.extend(encrypt(&c, n, seq, &[5; 960]));
+                ws.send(Message::binary(msg)).map_err(|e| e.to_string())?;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let gate_input = f32::from_bits(lan.output.metrics.gate_input.load(Relaxed));
+        let gate_out = f32::from_bits(lan.output.metrics.gate_output.load(Relaxed));
+        let gate_open = lan.output.metrics.gate_open.load(Relaxed) != 0;
+        if gate_input <= 0.
+            || gate_open != expected_open
+            || (!expected_open && gate_out != 0.)
+            || (expected_open && gate_out <= 0.)
+        {
+            return Err(format!(
+                "LAN gate threshold={threshold} input={gate_input} out={gate_out} open={gate_open}"
+            ));
+        }
+        println!(
+            "LAN_GATE threshold={threshold} input={gate_input} output={gate_out} open={gate_open}"
+        );
+    }
     let host = host.to_owned();
     drop(lan);
     if TcpStream::connect(host).is_ok() {
@@ -702,8 +855,12 @@ pub fn loopback_test() -> Result<(), String> {
     println!("WS=ok AES-GCM=ok auth=ok peers={count} frames={frames} errors={errors} closed=ok");
     Ok(())
 }
-pub fn browser_test_server() -> Result<(), String> {
-    let lan = Lan::start(None, 0.0, 0.0)?;
+pub fn browser_test_server(low_latency: bool) -> Result<(), String> {
+    let lan = Lan::start(None, 0.0, 0.0, 0.)?;
+    lan.output
+        .metrics
+        .low_latency
+        .store(low_latency as u32, Relaxed);
     println!("URL={}", lan.url);
     use std::io::Write;
     std::io::stdout().flush().map_err(|e| e.to_string())?;

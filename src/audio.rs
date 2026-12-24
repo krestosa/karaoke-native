@@ -13,6 +13,10 @@ use std::sync::{
 pub struct Metrics {
     pub gain: AtomicU32,
     pub noise: AtomicU32,
+    pub threshold: AtomicU32,
+    pub gate_input: AtomicU32,
+    pub gate_output: AtomicU32,
+    pub gate_open: AtomicU32,
     pub raw_rms: AtomicU32,
     pub filtered_rms: AtomicU32,
     pub frames: AtomicU64,
@@ -27,6 +31,8 @@ pub struct Metrics {
     pub missing: AtomicU64,
     pub jitter_frames: AtomicU32,
     pub output_queue: AtomicU32,
+    pub output_quantum: AtomicU32,
+    pub low_latency: AtomicU32,
 }
 impl Metrics {
     pub fn set_gain(&self, v: f32) {
@@ -62,6 +68,7 @@ impl Monitor {
         output: Option<&Device>,
         gain: f32,
         noise: f32,
+        threshold: f32,
     ) -> Result<Self, String> {
         let host = cpal::default_host();
         let i = input
@@ -80,6 +87,7 @@ impl Monitor {
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
         m.noise.store(noise.to_bits(), Relaxed);
+        m.threshold.store(threshold.to_bits(), Relaxed);
         let input = match ic.sample_format() {
             SampleFormat::F32 => capture::<f32>(&i, &ic.config(), producer, visual, m.clone()),
             SampleFormat::I16 => capture::<i16>(&i, &ic.config(), producer, visual, m.clone()),
@@ -88,10 +96,18 @@ impl Monitor {
             f => return Err(format!("Formato de entrada no soportado: {f:?}")),
         }?;
         let output = match oc.sample_format() {
-            SampleFormat::F32 => render::<f32>(&o, &oc.config(), consumer, m.clone(), RATE, or),
-            SampleFormat::I16 => render::<i16>(&o, &oc.config(), consumer, m.clone(), RATE, or),
-            SampleFormat::U16 => render::<u16>(&o, &oc.config(), consumer, m.clone(), RATE, or),
-            SampleFormat::I32 => render::<i32>(&o, &oc.config(), consumer, m.clone(), RATE, or),
+            SampleFormat::F32 => {
+                render::<f32>(&o, &oc.config(), consumer, m.clone(), RATE, or, false)
+            }
+            SampleFormat::I16 => {
+                render::<i16>(&o, &oc.config(), consumer, m.clone(), RATE, or, false)
+            }
+            SampleFormat::U16 => {
+                render::<u16>(&o, &oc.config(), consumer, m.clone(), RATE, or, false)
+            }
+            SampleFormat::I32 => {
+                render::<i32>(&o, &oc.config(), consumer, m.clone(), RATE, or, false)
+            }
             f => return Err(format!("Formato de salida no soportado: {f:?}")),
         }?;
         input.play().map_err(|e| e.to_string())?;
@@ -129,6 +145,7 @@ where
             let mut dropped = 0u64;
             let mut processed = 0u64;
             let noise = f32::from_bits(m.noise.load(Relaxed));
+            let threshold = f32::from_bits(m.threshold.load(Relaxed));
             for frame in data.chunks_exact(channels) {
                 let s = frame.iter().map(|v| f32::from_sample(*v)).sum::<f32>() / channels as f32;
                 let s = if s.is_finite() {
@@ -137,7 +154,7 @@ where
                     0.0
                 };
                 resampler.push(s, |sample| {
-                    processed += denoiser.push(sample, noise, |raw, v| {
+                    processed += denoiser.gated(sample, noise, threshold, |raw, v| {
                         raw_power += raw * raw;
                         if p.push(v).is_err() {
                             dropped += 1;
@@ -159,6 +176,10 @@ where
                     }) as u64;
                 });
             }
+            let (a, b, open) = denoiser.gate_levels();
+            m.gate_input.store(a.to_bits(), Relaxed);
+            m.gate_output.store(b.to_bits(), Relaxed);
+            m.gate_open.store(open as u32, Relaxed);
             m.frames.fetch_add((data.len() / channels) as u64, Relaxed);
             m.processed.fetch_add(processed, Relaxed);
             m.dropped.fetch_add(dropped, Relaxed);
@@ -177,6 +198,7 @@ fn render<T: SizedSample + FromSample<f32>>(
     m: Arc<Metrics>,
     ir: u32,
     or: u32,
+    output_clocked: bool,
 ) -> Result<Stream, String> {
     let channels = c.channels as usize;
     let target = (ir * 15 / 1000).max(1) as usize;
@@ -189,7 +211,9 @@ fn render<T: SizedSample + FromSample<f32>>(
         move |data: &mut [T], _| {
             let mut misses = 0;
             let mut dropped = 0;
-            let target = target.max(data.len() / channels + 4);
+            let quantum = ((data.len() / channels) as u64 * ir as u64).div_ceil(or as u64) as usize;
+            m.output_quantum.store(quantum as u32, Relaxed);
+            let target = target.max(quantum + 4);
             if q.len() > target * 3 {
                 while q.len() > target * 2 {
                     q.pop();
@@ -197,8 +221,11 @@ fn render<T: SizedSample + FromSample<f32>>(
                 }
             }
             m.output_queue.store(q.len() as u32, Relaxed);
-            let drift =
-                ((q.len() as f64 - target as f64) / target as f64 * 0.001).clamp(-0.004, 0.004);
+            let drift = if output_clocked {
+                0.0
+            } else {
+                ((q.len() as f64 - target as f64) / target as f64 * 0.001).clamp(-0.004, 0.004)
+            };
             let step = ir as f64 / or as f64 * (1.0 + drift);
             for frame in data.chunks_exact_mut(channels) {
                 if !started && q.len() >= target {
@@ -254,6 +281,7 @@ impl RemoteOutput {
         output: Option<&Device>,
         gain: f32,
         noise: f32,
+        threshold: f32,
     ) -> Result<(Self, HeapProducer<f32>), String> {
         let host = cpal::default_host();
         let o = output
@@ -266,11 +294,20 @@ impl RemoteOutput {
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
         m.noise.store(noise.to_bits(), Relaxed);
+        m.threshold.store(threshold.to_bits(), Relaxed);
         let output = match oc.sample_format() {
-            SampleFormat::F32 => render::<f32>(&o, &oc.config(), consumer, m.clone(), RATE, or),
-            SampleFormat::I16 => render::<i16>(&o, &oc.config(), consumer, m.clone(), RATE, or),
-            SampleFormat::U16 => render::<u16>(&o, &oc.config(), consumer, m.clone(), RATE, or),
-            SampleFormat::I32 => render::<i32>(&o, &oc.config(), consumer, m.clone(), RATE, or),
+            SampleFormat::F32 => {
+                render::<f32>(&o, &oc.config(), consumer, m.clone(), RATE, or, true)
+            }
+            SampleFormat::I16 => {
+                render::<i16>(&o, &oc.config(), consumer, m.clone(), RATE, or, true)
+            }
+            SampleFormat::U16 => {
+                render::<u16>(&o, &oc.config(), consumer, m.clone(), RATE, or, true)
+            }
+            SampleFormat::I32 => {
+                render::<i32>(&o, &oc.config(), consumer, m.clone(), RATE, or, true)
+            }
             f => return Err(format!("Formato de salida no soportado: {f:?}")),
         }?;
         output.play().map_err(|e| e.to_string())?;

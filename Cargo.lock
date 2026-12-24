@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "karaoke-native"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aes-gcm",
  "cpal",
