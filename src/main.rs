@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
 mod dsp;
+mod fluent;
 mod lan;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ACCENT: Color32 = Color32::from_rgb(96, 205, 255);
+use fluent::ACCENT;
 const MUTED: Color32 = Color32::from_rgb(160, 165, 174);
 const TEXT: Color32 = Color32::from_rgb(235, 238, 241);
 const PERIOD: f32 = 0.020;
@@ -56,8 +57,9 @@ impl History {
     }
     fn draw(&self, ui: &mut egui::Ui, running: bool) {
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 132.0), egui::Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 112.0), egui::Sense::hover());
         let p = ui.painter_at(rect);
+        p.rect_filled(rect, 8., Color32::from_black_alpha(28));
         let mid = rect.center().y;
         let head = rect.left() + rect.width() * PLAYHEAD;
         p.line_segment(
@@ -119,7 +121,6 @@ struct App {
     lan: Option<lan::Lan>,
     qr: Option<qrcode::QrCode>,
     lan_open: bool,
-    qr_certificate: bool,
 }
 fn floating(cc: &impl raw_window_handle::HasWindowHandle) {
     use raw_window_handle::RawWindowHandle;
@@ -171,10 +172,7 @@ fn noise_control(ui: &mut egui::Ui, strength: &mut f32, raw: f32, filtered: f32)
     });
     let width = ui.available_width();
     let (area, r) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click_and_drag());
-    let track = Rect::from_min_max(
-        Pos2::new(area.left() + 10.0, area.center().y - 4.0),
-        Pos2::new(area.right() - 10.0, area.center().y + 4.0),
-    );
+    let track = fluent::track(area, true);
     if r.clicked() || r.dragged() {
         if let Some(pos) = r.interact_pointer_pos() {
             *strength = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
@@ -211,11 +209,7 @@ fn noise_control(ui: &mut egui::Ui, strength: &mut f32, raw: f32, filtered: f32)
         );
     }
     let center = Pos2::new(x(*strength), track.center().y);
-    p.circle_filled(center, 9., Color32::from_rgb(46, 48, 52));
-    p.circle_filled(center, 5.4, ACCENT);
-    if r.has_focus() {
-        p.circle_stroke(center, 11., Stroke::new(1.0f32, ACCENT));
-    }
+    fluent::thumb(p, center, &r);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("● Entrada  {:.0} dB", db(raw).max(-60.0)))
@@ -265,26 +259,7 @@ impl App {
                 cc.egui_ctx.set_fonts(fonts);
             }
         }
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = Color32::TRANSPARENT;
-        v.window_fill = Color32::from_rgb(28, 30, 34);
-        v.override_text_color = Some(TEXT);
-        v.selection.bg_fill = ACCENT;
-        v.selection.stroke = Stroke::new(1.0f32, Color32::from_rgb(25, 50, 44));
-        v.widgets.inactive.bg_fill = Color32::from_white_alpha(12);
-        v.widgets.inactive.weak_bg_fill = Color32::from_white_alpha(12);
-        v.widgets.hovered.bg_fill = Color32::from_white_alpha(24);
-        v.widgets.hovered.weak_bg_fill = Color32::from_white_alpha(24);
-        v.widgets.active.bg_fill = Color32::from_white_alpha(30);
-        v.widgets.active.weak_bg_fill = Color32::from_white_alpha(30);
-        v.widgets.inactive.bg_stroke = Stroke::NONE;
-        v.widgets.hovered.bg_stroke = Stroke::NONE;
-        cc.egui_ctx.set_visuals(v);
-        cc.egui_ctx.style_mut(|s| {
-            s.spacing.item_spacing = Vec2::new(10., 8.);
-            s.spacing.button_padding = Vec2::new(12., 7.);
-            s.spacing.slider_width = 190.;
-        });
+        fluent::apply(&cc.egui_ctx);
         Self {
             monitor: None,
             inputs: audio::devices(true),
@@ -303,7 +278,6 @@ impl App {
             lan: None,
             qr: None,
             lan_open: false,
-            qr_certificate: false,
         }
     }
     fn start_stop(&mut self) {
@@ -363,7 +337,6 @@ impl App {
                 let out = self.output.checked_sub(1).and_then(|n| self.outputs.get(n));
                 match lan::Lan::start(out, self.gain, self.noise) {
                     Ok(l) => {
-                        self.qr_certificate = false;
                         self.qr = qrcode::QrCode::new(l.url.as_bytes()).ok();
                         self.lan = Some(l);
                         self.history = History::new();
@@ -372,24 +345,6 @@ impl App {
                 }
             }
         } else {
-            if let Some(l) = &self.lan {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(!self.qr_certificate, "Micrófono")
-                        .clicked()
-                    {
-                        self.qr_certificate = false;
-                        self.qr = qrcode::QrCode::new(l.url.as_bytes()).ok();
-                    }
-                    if ui
-                        .selectable_label(self.qr_certificate, "Certificado · primera vez")
-                        .clicked()
-                    {
-                        self.qr_certificate = true;
-                        self.qr = qrcode::QrCode::new(l.trust_url.as_bytes()).ok();
-                    }
-                });
-            }
             if let Some(qr) = &self.qr {
                 ui.vertical_centered(|ui| {
                     let width = qr.width();
@@ -416,11 +371,7 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.button("Copiar enlace").clicked() {
                     if let Some(l) = &self.lan {
-                        ui.ctx().copy_text(if self.qr_certificate {
-                            l.trust_url.clone()
-                        } else {
-                            l.url.clone()
-                        });
+                        ui.ctx().copy_text(l.url.clone());
                     }
                 }
                 if ui.button("Detener servidor").clicked() {
@@ -432,22 +383,13 @@ impl App {
                 }
             });
             ui.label(
-                RichText::new(if self.qr_certificate {
-                    "Descargá y verificá el certificado. Después volvé al QR Micrófono."
-                } else {
-                    "Escaneá el QR y activá el micrófono en el navegador."
-                })
+                RichText::new(
+                    "Escaneá con Chrome actualizado. Permití micrófono y acceso a la red local.",
+                )
                 .color(MUTED)
                 .size(12.),
             );
-            if let Some(l) = &self.lan {
-                ui.collapsing("Primera conexión · certificado HTTPS", |ui| {
-                    ui.small("Descargá el certificado y verificá su huella antes de confiar en él. No ignores advertencias de seguridad. Si cambia la IP o vence el certificado, repetí este paso.");
-                    ui.small("SHA-256 del certificado:");
-                    ui.small(&l.fingerprint);
-                    if !l.certificate_cached { ui.small("No se pudo guardar el certificado: se regenerará al reiniciar."); }
-                });
-            }
+
             ui.small(format!(
                 "Red de confianza · Audio cifrado · Salida {} Hz",
                 self.lan.as_ref().unwrap().output.rate
@@ -542,7 +484,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let running = self.monitor.is_some();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Monitor").size(22.).strong());
+                    ui.label(RichText::new("Monitor de voz").size(20.).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
@@ -643,7 +585,7 @@ impl eframe::App for App {
                                 .size(12.)
                                 .color(MUTED),
                         );
-                        ui.add(egui::Slider::new(&mut self.gain, 0.0..=1.0).show_value(false));
+                        fluent::slider(ui, &mut self.gain, 142.);
                     });
                 });
                 ui.add_space(10.);
@@ -670,13 +612,6 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "--lan-address-test") {
-        if let Err(e) = lan::address_test() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
     if std::env::args().any(|a| a == "--web-test-server") {
         if let Err(e) = lan::browser_test_server() {
             eprintln!("{e}");
@@ -718,8 +653,8 @@ fn main() -> eframe::Result<()> {
         "Karaoke",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([480., 420.])
-                .with_min_inner_size([440., 410.])
+                .with_inner_size([460., 400.])
+                .with_min_inner_size([420., 390.])
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_maximize_button(false)
