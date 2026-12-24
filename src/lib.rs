@@ -16,12 +16,13 @@ pub struct Engine {
     input: usize,
     output: usize,
     gain: f32,
+    local: lan::profiles::Identity,
     fast: bool,
     exclusive_output: bool,
 }
 impl Engine {
     fn new() -> Self {
-        Self {
+        let mut e = Self {
             monitor: None,
             lan: None,
             inputs: audio::devices(true),
@@ -29,44 +30,147 @@ impl Engine {
             input: 0,
             output: 0,
             gain: 0.2,
+            local: lan::profiles::Identity {
+                key: String::new(),
+                name: String::new(),
+            },
             fast: true,
-            exclusive_output: true,
+            exclusive_output: false,
+        };
+        for (key, devices, index) in [
+            ("selection:input", &e.inputs, &mut e.input),
+            ("selection:output", &e.outputs, &mut e.output),
+        ] {
+            if let Some(name) = lan::profiles::get(key).0 {
+                *index = devices
+                    .iter()
+                    .position(|d| audio::name(d) == name)
+                    .map_or(0, |i| i + 1);
+            }
+        }
+        e.local = e.local_identity();
+        e.gain = lan::profiles::get(&e.local.key).1;
+        e
+    }
+    fn local_identity(&self) -> lan::profiles::Identity {
+        use cpal::traits::HostTrait;
+        let device = self
+            .input
+            .checked_sub(1)
+            .and_then(|i| self.inputs.get(i))
+            .cloned()
+            .or_else(|| cpal::default_host().default_input_device());
+        let name = device
+            .as_ref()
+            .map(audio::name)
+            .unwrap_or_else(|| "Micrófono PC".into());
+        let selected = self
+            .input
+            .checked_sub(1)
+            .and_then(|i| self.inputs.get(i))
+            .map(audio::name);
+        let key = native_audio::input_id(selected.as_deref()).unwrap_or_else(|| name.clone());
+        lan::profiles::Identity {
+            key: format!("pc:{key}"),
+            name,
         }
     }
-    fn start_pc(&mut self) -> Result<(), String> {
-        if self.monitor.is_some() {
-            return Ok(());
+    fn configure(
+        &mut self,
+        pc: bool,
+        wifi: bool,
+        input: usize,
+        output: usize,
+        exclusive: bool,
+    ) -> Result<(), String> {
+        if input > self.inputs.len() || output > self.outputs.len() {
+            return Err("Dispositivo inválido".into());
         }
-        if self.exclusive_output && self.lan.is_some() {
-            return Err("Detené LAN antes de usar la salida exclusiva con USB, o seleccioná salida compartida.".into());
-        }
-        let monitor = audio::Monitor::start_mode(
-            self.input.checked_sub(1).and_then(|n| self.inputs.get(n)),
-            self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
-            self.gain,
+        let previous = (
+            self.monitor.is_some(),
+            self.lan.is_some(),
+            self.input,
+            self.output,
             self.exclusive_output,
-        )?;
-        self.monitor = Some(monitor);
+        );
+        if let Err(error) = self.apply_config(pc, wifi, input, output, exclusive) {
+            let (pc, wifi, input, output, exclusive) = previous;
+            return match self.apply_config(pc, wifi, input, output, exclusive) {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!(
+                    "{error}. No se pudo restaurar la salida anterior: {restore}"
+                )),
+            };
+        }
         Ok(())
     }
-    fn start_lan(&mut self) -> Result<(), String> {
-        if self.lan.is_some() {
-            return Ok(());
+    fn apply_config(
+        &mut self,
+        pc: bool,
+        wifi: bool,
+        input: usize,
+        output: usize,
+        exclusive: bool,
+    ) -> Result<(), String> {
+        let effective = exclusive && !(pc && wifi);
+        let output_changed = output != self.output;
+        if self.monitor.as_ref().is_some_and(|m| {
+            !pc || input != self.input
+                || m.metrics.errors.load(Relaxed) != 0
+                || output_changed
+                || (m.metrics.exclusive_output.load(Relaxed) != 0) != effective
+        }) {
+            self.monitor = None;
         }
-        if self.exclusive_output && self.monitor.is_some() {
-            return Err("Detené USB antes de usar la salida exclusiva con LAN, o seleccioná salida compartida.".into());
+        if !wifi {
+            self.lan = None;
         }
-        let l = lan::Lan::start_mode(
-            self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
-            1.,
-            self.exclusive_output,
-        )?;
-        l.output.metrics.independent_sources.store(1, Relaxed);
-        l.output
-            .metrics
-            .low_latency
-            .store((self.fast || self.exclusive_output) as u32, Relaxed);
-        self.lan = Some(l);
+        let replace_lan = self.lan.as_ref().is_some_and(|l| {
+            output_changed
+                || l.output.metrics.errors.load(Relaxed) != 0
+                || !l.output.running()
+                || (l.output.metrics.exclusive_output.load(Relaxed) != 0) != effective
+        });
+        if replace_lan {
+            if let Some(l) = &mut self.lan {
+                l.output.release();
+            }
+        }
+        let input_changed = self.input != input || (pc && self.monitor.is_none());
+        self.input = input;
+        self.output = output;
+        if input_changed {
+            self.local = self.local_identity();
+            self.gain = lan::profiles::get(&self.local.key).1;
+        }
+        self.exclusive_output = exclusive;
+        let out = output.checked_sub(1).and_then(|n| self.outputs.get(n));
+        if wifi {
+            if let Some(l) = &mut self.lan {
+                if replace_lan {
+                    l.replace_output(out, effective)?;
+                }
+            } else {
+                let l = lan::Lan::start_mode(out, 1., effective)?;
+                l.output.metrics.independent_sources.store(1, Relaxed);
+                self.lan = Some(l);
+            }
+            if let Some(l) = &self.lan {
+                l.output
+                    .metrics
+                    .low_latency
+                    .store(self.fast as u32, Relaxed);
+                l.output.metrics.wake_mixer();
+            }
+        }
+        if pc && self.monitor.is_none() {
+            self.monitor = Some(audio::Monitor::start_mode(
+                input.checked_sub(1).and_then(|n| self.inputs.get(n)),
+                out,
+                self.gain,
+                effective,
+            )?);
+        }
         Ok(())
     }
     fn wave(&mut self, out: &mut [f32]) -> usize {
@@ -98,15 +202,29 @@ impl Engine {
         count
     }
     fn snapshot(&mut self) -> Value {
+        let local = &self.local;
+        let alias = lan::profiles::get(&local.key)
+            .0
+            .unwrap_or_else(|| local.name.clone());
         let mut sources = vec![
-            json!({"id":0,"name":"Micrófono PC","active":self.monitor.is_some(),"gain":self.gain,"raw":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.raw_rms.load(Relaxed))),"filtered":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.filtered_rms.load(Relaxed)))}),
+            json!({"id":0,"name":alias,"device":local.name,"key":local.key,"active":self.monitor.is_some(),"gain":self.gain,"raw":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.raw_rms.load(Relaxed))),"filtered":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.filtered_rms.load(Relaxed)))}),
         ];
         let mut metrics = json!({});
         if let Some(l) = &self.lan {
             if let Ok(map) = l.sources.lock() {
                 for (id, s) in map.iter() {
                     let m = &s.metrics;
-                    sources.push(json!({"id":id,"name":format!("Wi-Fi {id}"),"active":true,"gain":f32::from_bits(m.gain.load(Relaxed)),"raw":f32::from_bits(m.raw_rms.load(Relaxed)),"filtered":f32::from_bits(m.filtered_rms.load(Relaxed))}));
+                    let device = s
+                        .identity
+                        .as_ref()
+                        .map_or_else(|| format!("Wi-Fi {id}"), |d| d.name.clone());
+                    let key = s.identity.as_ref().map_or("", |d| d.key.as_str());
+                    let alias = s
+                        .identity
+                        .as_ref()
+                        .and_then(|d| lan::profiles::get(&d.key).0)
+                        .unwrap_or_else(|| device.clone());
+                    sources.push(json!({"id":id,"name":alias,"device":device,"key":key,"active":true,"gain":f32::from_bits(m.gain.load(Relaxed)),"raw":f32::from_bits(m.raw_rms.load(Relaxed)),"filtered":f32::from_bits(m.filtered_rms.load(Relaxed))}));
                 }
             }
             let m = &l.output.metrics;
@@ -130,6 +248,7 @@ impl Engine {
             return Err("Ajuste fuera de rango".into());
         }
         if id == 0 {
+            lan::profiles::update(&self.local.key, None, Some(gain))?;
             self.gain = gain;
             if let Some(m) = &self.monitor {
                 m.metrics.set_gain(gain);
@@ -138,11 +257,48 @@ impl Engine {
         }
         let l = self.lan.as_ref().ok_or("Wi-Fi inactivo")?;
         let map = l.sources.lock().map_err(|_| "Mezclador no disponible")?;
-        let s = map.get(&id).ok_or("Micrófono desconectado")?;
+        let s = map.get(&id).cloned().ok_or("Micrófono desconectado")?;
+        drop(map);
+        if let Some(d) = &s.identity {
+            lan::profiles::update(&d.key, None, Some(gain))?;
+        }
         s.metrics.set_gain(gain);
         s.customized.store(true, Relaxed);
         Ok(())
     }
+}
+/// # Safety
+/// The engine must be live and exclusively accessed; data must be valid for len bytes.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_rename(
+    p: *mut Engine,
+    id: u64,
+    data: *const u8,
+    len: usize,
+) -> *mut c_char {
+    result((|| {
+        if p.is_null() || data.is_null() || len > 160 {
+            return Err("Nombre inválido".into());
+        }
+        let alias = std::str::from_utf8(std::slice::from_raw_parts(data, len))
+            .map_err(|_| "Nombre inválido")?
+            .trim();
+        if alias.chars().any(char::is_control) {
+            return Err("Nombre inválido".into());
+        }
+        let e = &mut *p;
+        let key = if id == 0 {
+            e.local.key.clone()
+        } else {
+            let l = e.lan.as_ref().ok_or("Wi-Fi inactivo")?;
+            let map = l.sources.lock().map_err(|_| "Mezclador no disponible")?;
+            map.get(&id)
+                .and_then(|s| s.identity.as_ref())
+                .map(|d| d.key.clone())
+                .ok_or("Actualiza la APK para identificar el dispositivo")?
+        };
+        lan::profiles::update(&key, Some(alias), None)
+    })())
 }
 fn string(v: Value) -> *mut c_char {
     CString::new(v.to_string()).unwrap().into_raw()
@@ -152,6 +308,19 @@ fn result(r: Result<(), String>) -> *mut c_char {
         Ok(()) => json!({"ok":true}),
         Err(e) => json!({"ok":false,"error":e}),
     })
+}
+/// # Safety
+/// The engine must be live and exclusively accessed; data points to len readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_media(p: *mut Engine, data: *const u8, len: usize) {
+    if p.is_null() || data.is_null() || len > lan::media::LIMIT {
+        return;
+    }
+    if let Some(l) = &(*p).lan {
+        if let Ok(mut feed) = l.media.lock() {
+            *feed = std::slice::from_raw_parts(data, len).to_vec();
+        }
+    }
 }
 #[no_mangle]
 pub extern "C" fn karaoke_new() -> *mut Engine {
@@ -194,24 +363,26 @@ pub unsafe extern "C" fn karaoke_snapshot(p: *mut Engine) -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_pc(p: *mut Engine, on: i32) -> *mut c_char {
     let e = &mut *p;
-    result(if on != 0 {
-        e.start_pc()
-    } else {
-        e.monitor = None;
-        Ok(())
-    })
+    result(e.configure(
+        on != 0,
+        e.lan.is_some(),
+        e.input,
+        e.output,
+        e.exclusive_output,
+    ))
 }
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_lan(p: *mut Engine, on: i32) -> *mut c_char {
     let e = &mut *p;
-    result(if on != 0 {
-        e.start_lan()
-    } else {
-        e.lan = None;
-        Ok(())
-    })
+    result(e.configure(
+        e.monitor.is_some(),
+        on != 0,
+        e.input,
+        e.output,
+        e.exclusive_output,
+    ))
 }
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
@@ -229,7 +400,7 @@ pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
         l.output
             .metrics
             .low_latency
-            .store((on != 0 || e.exclusive_output) as u32, Relaxed);
+            .store((on != 0) as u32, Relaxed);
     }
 }
 /// # Safety
@@ -237,12 +408,13 @@ pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_exclusive_output(p: *mut Engine, on: i32) -> *mut c_char {
     let e = &mut *p;
-    result(if e.monitor.is_some() || e.lan.is_some() {
-        Err("Detené las entradas antes de cambiar el modo de salida".into())
-    } else {
-        e.exclusive_output = on != 0;
-        Ok(())
-    })
+    result(e.configure(
+        e.monitor.is_some(),
+        e.lan.is_some(),
+        e.input,
+        e.output,
+        on != 0,
+    ))
 }
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
@@ -254,6 +426,8 @@ pub unsafe extern "C" fn karaoke_devices(p: *mut Engine, refresh: i32) -> *mut c
         e.outputs = audio::devices(false);
         e.input = 0;
         e.output = 0;
+        e.local = e.local_identity();
+        e.gain = lan::profiles::get(&e.local.key).1;
     }
     string(
         json!({"inputs":e.inputs.iter().map(audio::name).collect::<Vec<_>>(),"outputs":e.outputs.iter().map(audio::name).collect::<Vec<_>>(),"input":e.input,"output":e.output}),
@@ -264,15 +438,27 @@ pub unsafe extern "C" fn karaoke_devices(p: *mut Engine, refresh: i32) -> *mut c
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_select(p: *mut Engine, i: usize, o: usize) -> *mut c_char {
     let e = &mut *p;
-    result(if e.monitor.is_some() || e.lan.is_some() {
-        Err("Detené las entradas primero".into())
-    } else if i > e.inputs.len() || o > e.outputs.len() {
-        Err("Dispositivo inválido".into())
-    } else {
-        e.input = i;
-        e.output = o;
-        Ok(())
-    })
+    result((|| {
+        e.configure(
+            e.monitor.is_some(),
+            e.lan.is_some(),
+            i,
+            o,
+            e.exclusive_output,
+        )?;
+        let input = i
+            .checked_sub(1)
+            .and_then(|i| e.inputs.get(i))
+            .map(audio::name)
+            .unwrap_or_default();
+        let output = o
+            .checked_sub(1)
+            .and_then(|i| e.outputs.get(i))
+            .map(audio::name)
+            .unwrap_or_default();
+        lan::profiles::update("selection:input", Some(&input), None)?;
+        lan::profiles::update("selection:output", Some(&output), None)
+    })())
 }
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
@@ -280,7 +466,7 @@ pub unsafe extern "C" fn karaoke_select(p: *mut Engine, i: usize, o: usize) -> *
 pub unsafe extern "C" fn karaoke_qr(p: *mut Engine) -> *mut c_char {
     let e = &mut *p;
     if let Some(l) = &e.lan {
-        match qrcode::QrCode::new(l.url.as_bytes()) {
+        match qrcode::QrCode::new(l.pairing_url.as_bytes()) {
             Ok(q) => {
                 let size = q.width();
                 let bits = (0..size)
@@ -293,7 +479,7 @@ pub unsafe extern "C" fn karaoke_qr(p: *mut Engine) -> *mut c_char {
                         }
                     })
                     .collect::<String>();
-                string(json!({"size":size,"bits":bits,"url":l.url}))
+                string(json!({"size":size,"bits":bits,"url":l.pairing_url}))
             }
             Err(_) => string(json!({"error":"QR inválido"})),
         }

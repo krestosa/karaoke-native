@@ -6,7 +6,7 @@ use cpal::{
 use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
 use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
-    Arc,
+    Arc, OnceLock,
 };
 
 #[derive(Default)]
@@ -50,8 +50,14 @@ pub struct Metrics {
     pub output_period_us: AtomicU32,
     pub endpoint_latency_us: AtomicU32,
     pub endpoint_padding_us: AtomicU32,
+    pub(crate) mixer: OnceLock<std::thread::Thread>,
 }
 impl Metrics {
+    pub(crate) fn wake_mixer(&self) {
+        if let Some(thread) = self.mixer.get() {
+            thread.unpark();
+        }
+    }
     pub fn set_gain(&self, v: f32) {
         self.gain.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
@@ -185,6 +191,7 @@ where
     let channels = c.channels as usize;
     let err = m.clone();
     let mut resampler = Resampler::new(c.sample_rate.0);
+    let mut guard = crate::dsp::FeedbackGuard::new();
     let mut power = 0.0f32;
     let mut peak = 0.0f32;
     let mut count = 0usize;
@@ -202,7 +209,7 @@ where
                 };
                 resampler.push(s, |sample| {
                     processed += 1;
-                    let v = sample;
+                    let v = guard.process(sample);
                     {
                         if p.push(v).is_err() {
                             dropped += 1;
@@ -273,6 +280,12 @@ fn render<T: SizedSample + FromSample<f32>>(
             let mut dropped = 0;
             let quantum = ((data.len() / channels) as u64 * ir as u64).div_ceil(or as u64) as usize;
             m.output_quantum.store(quantum as u32, Relaxed);
+            if output_clocked {
+                m.output_period_us.store(
+                    (data.len() as u64 / channels as u64 * 1_000_000 / or as u64) as u32,
+                    Relaxed,
+                );
+            }
             m.max_quantum.fetch_max(quantum as u32, Relaxed);
             let _ = m.min_quantum.try_update(Relaxed, Relaxed, |n| {
                 Some(if n == 0 {
@@ -367,6 +380,9 @@ fn render<T: SizedSample + FromSample<f32>>(
                 local_extra = (local_extra + (period / 2).max(4)).min(period * 2);
             }
             m.output_queue_after.store(q.len() as u32, Relaxed);
+            if output_clocked {
+                m.wake_mixer();
+            }
             m.output_frames
                 .fetch_add((data.len() / channels) as u64, Relaxed);
             m.output_silence.fetch_add(silent, Relaxed);
@@ -395,22 +411,50 @@ impl RemoteOutput {
         gain: f32,
         exclusive: bool,
     ) -> Result<(Self, HeapProducer<f32>), String> {
-        if exclusive {
+        let m = Arc::new(Metrics::default());
+        m.set_gain(gain);
+        Self::start_with_metrics(output, exclusive, m)
+    }
+    pub fn release(&mut self) {
+        self._output = None;
+        self._native = None;
+    }
+    pub fn running(&self) -> bool {
+        self._output.is_some() || self._native.is_some()
+    }
+    pub fn start_with_metrics(
+        output: Option<&Device>,
+        exclusive: bool,
+        m: Arc<Metrics>,
+    ) -> Result<(Self, HeapProducer<f32>), String> {
+        m.exclusive_output.store(0, Relaxed);
+        m.native_backend.store(0, Relaxed);
+        m.output_quantum.store(0, Relaxed);
+        m.output_period_us.store(0, Relaxed);
+        if exclusive || !std::env::args().any(|a| a == "--legacy-audio") {
             let name = output
                 .map(|d| d.name())
                 .transpose()
                 .map_err(|e| e.to_string())?;
-            let (native, metrics, producer, rate) =
-                crate::native_audio::Native::start_remote(name, gain)?;
-            return Ok((
-                Self {
-                    _output: None,
-                    _native: Some(native),
-                    metrics,
-                    rate,
-                },
-                producer,
-            ));
+            match crate::native_audio::Native::start_remote(name, m.clone(), exclusive) {
+                Ok((native, metrics, producer, rate)) => {
+                    return Ok((
+                        Self {
+                            _output: None,
+                            _native: Some(native),
+                            metrics,
+                            rate,
+                        },
+                        producer,
+                    ))
+                }
+                Err(e) if exclusive => return Err(e),
+                Err(e) => {
+                    eprintln!("Salida nativa compartida no disponible: {e}");
+                    m.errors.store(0, Relaxed);
+                    m.native_backend.store(0, Relaxed);
+                }
+            }
         }
         let host = cpal::default_host();
         let o = output
@@ -420,8 +464,6 @@ impl RemoteOutput {
         let oc = o.default_output_config().map_err(|e| e.to_string())?;
         let or = oc.sample_rate().0;
         let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
-        let m = Arc::new(Metrics::default());
-        m.set_gain(gain);
         let output = match oc.sample_format() {
             SampleFormat::F32 => {
                 render::<f32>(&o, &oc.config(), consumer, m.clone(), RATE, or, true)

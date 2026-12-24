@@ -21,6 +21,9 @@ public sealed class MainWindow : Window
     readonly Grid root=new();
     readonly TitleBar titleBar=new(){Title="Karaoke"};
     readonly Wave wave=new();
+    readonly PlayingCard playing=new();
+    readonly NowPlaying media;
+    byte[] mediaJson=System.Text.Encoding.UTF8.GetBytes("{}");
     readonly Button settingsButton, micButton, qrButton, mixerButton, fullscreenButton;
     RectInt32 restoreBounds;
     OverlappedPresenter? normalPresenter;
@@ -43,12 +46,15 @@ public sealed class MainWindow : Window
     readonly IntPtr hwnd;
     Snapshot snapshot=new();
     bool showMetrics,closed,settingsOpen,mixerOpen;
-    bool fast=true,exclusiveOutput=true;
+    bool fast=true,audioErrorReported;
     Flyout? settingsFlyout,mixerFlyout;
+    Window? qrWindow;
     ContentDialog? dialog;
     StackPanel? mixerCards;
     string sourceSignature="";
     readonly Dictionary<ulong,Card> cards=new();
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode)] static extern IntPtr ExtractIconW(IntPtr instance,string file,uint index);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int n);
@@ -67,6 +73,12 @@ public sealed class MainWindow : Window
         ExtendsContentIntoTitleBar=true;SetTitleBar(titleBar);
         hwnd=WindowNative.GetWindowHandle(this);
         var app=AppWindow;
+        // Load the icon embedded in the single-file executable itself.
+        var icon=ExtractIconW(IntPtr.Zero,Environment.ProcessPath!,0);
+        if(icon!=IntPtr.Zero&&icon!=new IntPtr(1)){
+            try{app.SetIcon(Microsoft.UI.Win32Interop.GetIconIdFromIcon(icon));}
+            finally{DestroyIcon(icon);}
+        }
         normalPresenter=app.Presenter as OverlappedPresenter;
         if(normalPresenter is not null){normalPresenter.IsAlwaysOnTop=false;normalPresenter.IsResizable=true;normalPresenter.IsMaximizable=true;normalPresenter.IsMinimizable=true;}
         app.IsShownInSwitchers=true;
@@ -77,8 +89,10 @@ public sealed class MainWindow : Window
         root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
         root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
         root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
-        root.Children.Add(wave);
-        Grid.SetRow(metrics,1);root.Children.Add(metrics);
+        root.RowDefinitions.Insert(0,new RowDefinition{Height=GridLength.Auto});
+        root.Children.Add(playing);
+        Grid.SetRow(wave,1);root.Children.Add(wave);
+        Grid.SetRow(metrics,2);root.Children.Add(metrics);
         var controls=new Grid{HorizontalAlignment=HorizontalAlignment.Center,Height=72,Width=282};
         controls.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(100)});
         controls.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(82)});
@@ -93,7 +107,7 @@ public sealed class MainWindow : Window
         mixerButton=IconButton("\uE767","Mezclador de micrófonos",40,19);
         fullscreenButton=IconButton("\uE740","Pantalla completa",40,18);
         right.Children.Add(fullscreenButton);right.Children.Add(mixerButton);
-        Grid.SetColumn(right,2);controls.Children.Add(right);Grid.SetRow(controls,2);root.Children.Add(controls);
+        Grid.SetColumn(right,2);controls.Children.Add(right);Grid.SetRow(controls,3);root.Children.Add(controls);
         settingsButton.Click+=(_,_)=>OpenSettings();
         mixerButton.Click+=(_,_)=>OpenMixer();
         qrButton.Click+=async(_,_)=>await OpenQr();
@@ -102,12 +116,14 @@ public sealed class MainWindow : Window
         f11.Invoked+=(_,args)=>{if(dialog==null){ToggleFullscreen();args.Handled=true;}};
         root.KeyboardAccelerators.Add(f11);
         micButton.Click+=async(_,_)=>{var r=engine.PC(!snapshot.Pc);if(!r.Ok)await Error(r.Error);Refresh();};
+        media=new NowPlaying(DispatcherQueue,track=>{if(!closed){playing.Update(track);mediaJson=track.Json();engine.Media(mediaJson);}});
+        _=media.Start();
         system.ColorValuesChanged+=ColorChanged;root.ActualThemeChanged+=(_,_)=>ApplyAccent();
         root.Loaded+=(_,_)=>{
             ApplyAccent();Refresh();
             if(!SetWindowSubclass(hwnd,nativeProc,TimerId,0)||SetTimer(hwnd,TimerId,20,IntPtr.Zero)==0)throw new InvalidOperationException("No se pudo iniciar el reloj de audio.");
         };
-        Closed+=(_,_)=>{closed=true;KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
+        Closed+=(_,_)=>{closed=true;qrWindow?.Close();media.Dispose();KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
     }
     IntPtr NativeWindowProc(IntPtr h,uint msg,nuint w,IntPtr l,nuint id,nuint data){
         if(msg==EnterSizeMove)moving=true;
@@ -224,7 +240,13 @@ public sealed class MainWindow : Window
         var old=snapshot.Pc;var oldLan=snapshot.Lan;
         snapshot=engine.Snapshot();
         if(old!=snapshot.Pc||oldLan!=snapshot.Lan)StyleButtons();
-        if(snapshot.Error){engine.PC(false);engine.LAN(false);snapshot=engine.Snapshot();StyleButtons();_ = Error("El dispositivo de audio dejó de responder.");}
+        if(!oldLan&&snapshot.Lan)engine.Media(mediaJson);
+        if(snapshot.Error&&!audioErrorReported){
+            audioErrorReported=true;
+            var recovery=engine.ExclusiveOutput(false);
+            snapshot=engine.Snapshot();StyleButtons();
+            if(!recovery.Ok)_=Error(recovery.Error??"No se pudo recuperar la salida. Cambia el dispositivo en Configuración.");
+        }else if(!snapshot.Error)audioErrorReported=false;
         if(showMetrics){
             var m=snapshot.Metrics;
             metrics.Text=snapshot.Lan?
@@ -236,34 +258,58 @@ public sealed class MainWindow : Window
     }
     async Task Error(string? message){
         if(dialog!=null||closed)return;
-        dialog=new ContentDialog{XamlRoot=root.XamlRoot,Title="Karaoke",Content=message??"No se pudo realizar la acción.",CloseButtonText="Cerrar"};
+        dialog=new ContentDialog{XamlRoot=root.XamlRoot,Background=PopupMaterial(),Title="Karaoke",Content=message??"No se pudo realizar la acción.",CloseButtonText="Cerrar"};
         try{await dialog.ShowAsync();}finally{dialog=null;}
     }
     static TextBlock Text(string value,double size=13)=>new(){Text=value,FontSize=size,TextWrapping=TextWrapping.Wrap};
-    static Flyout FlyoutFor(FrameworkElement content)=>new(){Content=content,Placement=FlyoutPlacementMode.Top,ShouldConstrainToRootBounds=false};
+    AcrylicBrush PopupMaterial(){
+        bool dark=root.ActualTheme!=ElementTheme.Light;
+        return new AcrylicBrush{
+            TintColor=dark?Color.FromArgb(255,32,32,32):Color.FromArgb(255,249,249,249),
+            FallbackColor=dark?Color.FromArgb(255,43,43,43):Color.FromArgb(255,249,249,249),
+            TintOpacity=.65,TintLuminosityOpacity=.85
+        };
+    }
+    Flyout FlyoutFor(FrameworkElement content){
+        var style=new Style(typeof(FlyoutPresenter));
+        style.Setters.Add(new Setter(Control.BackgroundProperty,PopupMaterial()));
+        return new Flyout{Content=content,Placement=FlyoutPlacementMode.Top,ShouldConstrainToRootBounds=false,FlyoutPresenterStyle=style};
+    }
     void OpenSettings(){
         if(settingsOpen){settingsFlyout?.Hide();return;}
         var d=engine.Devices();
         var panel=new StackPanel{Width=290,Spacing=10};
         panel.Children.Add(new TextBlock{Text="Configuración",FontSize=17,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});
-        bool canChange=!snapshot.Pc&&!snapshot.Lan;
-        var input=Picker("Micrófono",d.Inputs,d.Input,canChange);
-        var output=Picker("Salida",d.Outputs,d.Output,canChange);
+        var input=Picker("Micrófono",d.Inputs,d.Input,true);
+        var output=Picker("Salida",d.Outputs,d.Output,true);
         panel.Children.Add(input);panel.Children.Add(output);
-        input.SelectionChanged+=(_,_)=>{if(input.SelectedIndex>=0&&output.SelectedIndex>=0)engine.Select(input.SelectedIndex,output.SelectedIndex);};
-        output.SelectionChanged+=(_,_)=>{if(input.SelectedIndex>=0&&output.SelectedIndex>=0)engine.Select(input.SelectedIndex,output.SelectedIndex);};
-        if(!canChange)panel.Children.Add(Text("Detené las entradas para cambiar dispositivos.",11));
+        var feedback=Text("",11);
+        feedback.Visibility=Visibility.Collapsed;
+        bool updating=false;
+        void Select(){
+            if(updating||input.SelectedIndex<0||output.SelectedIndex<0)return;
+            var r=engine.Select(input.SelectedIndex,output.SelectedIndex);
+            if(!r.Ok){
+                updating=true;
+                var actual=engine.Devices();
+                input.SelectedIndex=actual.Input;output.SelectedIndex=actual.Output;
+                updating=false;
+            }
+            feedback.Text=r.Ok?"Dispositivos actualizados.":r.Error??"No se pudo cambiar el dispositivo.";
+            feedback.Visibility=Visibility.Visible;Refresh();
+        }
+        input.SelectionChanged+=(_,_)=>Select();
+        output.SelectionChanged+=(_,_)=>Select();
+        panel.Children.Add(feedback);
         var metricSwitch=new ToggleSwitch{Header="Mostrar métricas",IsOn=showMetrics,OnContent="",OffContent=""};
         metricSwitch.Toggled+=(_,_)=>{showMetrics=metricSwitch.IsOn;metrics.Visibility=showMetrics?Visibility.Visible:Visibility.Collapsed;Refresh();};panel.Children.Add(metricSwitch);
-        var exclusive=new ToggleSwitch{Header="Salida exclusiva",IsOn=exclusiveOutput,IsEnabled=canChange,OnContent="",OffContent=""};
-        panel.Children.Add(exclusive);
-        panel.Children.Add(Text("Modo de baja latencia: reserva la salida para Karaoke. Para música externa o USB y Wi-Fi simultáneos, desactivá esta opción.",11));
-        var latency=new ToggleSwitch{Header="Baja latencia Wi-Fi",IsOn=fast||exclusiveOutput,IsEnabled=!exclusiveOutput,OnContent="",OffContent=""};
-        exclusive.Toggled+=(_,_)=>{var r=engine.ExclusiveOutput(exclusive.IsOn);if(r.Ok){exclusiveOutput=exclusive.IsOn;latency.IsEnabled=!exclusiveOutput;latency.IsOn=fast||exclusiveOutput;}else{exclusive.IsOn=exclusiveOutput;}};
-        latency.Toggled+=(_,_)=>{if(!exclusiveOutput){fast=latency.IsOn;engine.Fast(fast);}};panel.Children.Add(latency);
+        panel.Children.Add(Text("Salida compartida de baja latencia. La música de Windows, USB y Wi-Fi pueden sonar juntos.",11));
+        var latency=new ToggleSwitch{Header="Baja latencia Wi-Fi",IsOn=fast,OnContent="",OffContent=""};
+        latency.Toggled+=(_,_)=>{fast=latency.IsOn;engine.Fast(fast);};panel.Children.Add(latency);
         var floatingSwitch=new ToggleSwitch{Header="Ventana flotante",IsOn=floating,OnContent="",OffContent=""};
         floatingSwitch.Toggled+=(_,_)=>{floating=floatingSwitch.IsOn;ApplyFloating();};panel.Children.Add(floatingSwitch);
-        settingsFlyout=FlyoutFor(panel);settingsOpen=true;settingsFlyout.Closed+=(_,_)=>settingsOpen=false;settingsFlyout.ShowAt(settingsButton);
+        var scroll=new ScrollViewer{Content=panel,MaxHeight=560,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        settingsFlyout=FlyoutFor(scroll);settingsOpen=true;settingsFlyout.Closed+=(_,_)=>settingsOpen=false;settingsFlyout.ShowAt(settingsButton);
     }
     void ToggleFullscreen(){
         settingsFlyout?.Hide();mixerFlyout?.Hide();
@@ -301,19 +347,50 @@ public sealed class MainWindow : Window
     }
     async Task OpenQr(){
         if(dialog!=null)return;
+        if(qrWindow!=null){qrWindow.Close();return;}
         if(!snapshot.Lan){var r=engine.LAN(true);if(!r.Ok){await Error(r.Error);return;}Refresh();}
         var q=engine.Qr();if(q.Size<=0||q.Bits.Length!=q.Size*q.Size){await Error(q.Error);return;}
-        double step=2,side=(q.Size+8)*step;
+        double scale=root.XamlRoot.RasterizationScale;
+        double step=Math.Max(1,Math.Floor(280*scale/(q.Size+8)))/scale,side=(q.Size+8)*step;
         var code=new Canvas{Width=side,Height=side,Background=new SolidColorBrush(Colors.White),HorizontalAlignment=HorizontalAlignment.Center};
         var black=new SolidColorBrush(Colors.Black);
         for(int y=0;y<q.Size;y++)for(int x=0;x<q.Size;x++)if(q.Bits[y*q.Size+x]=='1'){var pixel=new Rectangle{Width=step,Height=step,Fill=black};Canvas.SetLeft(pixel,(x+4)*step);Canvas.SetTop(pixel,(y+4)*step);code.Children.Add(pixel);}
-        var stack=new StackPanel{Spacing=5,HorizontalAlignment=HorizontalAlignment.Center};
+        var stack=new StackPanel{Spacing=12,HorizontalAlignment=HorizontalAlignment.Center};
         stack.Children.Add(code);
-        stack.Children.Add(new TextBlock{Text="Escaneá el QR desde Karaoke Mic en Android.",TextWrapping=TextWrapping.Wrap,FontSize=12,MaxWidth=230,TextAlignment=TextAlignment.Center});
-        dialog=new ContentDialog{Title="Conectar app Android",XamlRoot=root.XamlRoot,Content=stack,PrimaryButtonText="Copiar enlace",SecondaryButtonText="Detener Wi-Fi",CloseButtonText="Cerrar"};
-        dialog.PrimaryButtonClick+=(_,e)=>{var data=new DataPackage();data.SetText(q.Url);Clipboard.SetContent(data);e.Cancel=true;};
-        dialog.SecondaryButtonClick+=(_,_)=>{engine.LAN(false);Refresh();};
-        try{await dialog.ShowAsync();}finally{dialog=null;}
+        stack.Children.Add(new TextBlock{Text="Escanea con la cámara de Android para instalar o conectar Karaoke. Si ya tienes la app, también puedes escanear desde ella.",TextWrapping=TextWrapping.Wrap,FontSize=12,MaxWidth=280,TextAlignment=TextAlignment.Center});
+        var panel=new StackPanel{Spacing=12,Width=336};
+        panel.Children.Add(new TextBlock{Text="Conectar app Android",FontSize=18,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});
+        panel.Children.Add(stack);
+        var buttons=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,HorizontalAlignment=HorizontalAlignment.Center};
+        var copy=new Button{Content="Copiar enlace"};var stop=new Button{Content="Detener Wi-Fi"};var close=new Button{Content="Cerrar"};
+        buttons.Children.Add(copy);buttons.Children.Add(stop);buttons.Children.Add(close);panel.Children.Add(buttons);
+        // Owned native window, never participates in the main window's layout.
+        var popup=new Window{Title="Conectar app Android",SystemBackdrop=new DesktopAcrylicBackdrop()};
+        var body=new Grid{Padding=new Thickness(16),RequestedTheme=root.ActualTheme};
+        body.Children.Add(panel);popup.Content=body;
+        var childHwnd=WindowNative.GetWindowHandle(popup);
+        SetWindowLongPtr(childHwnd,-8,hwnd);
+        long flags=GetWindowLongPtr(childHwnd,-20).ToInt64();
+        SetWindowLongPtr(childHwnd,-20,new IntPtr((flags|0x80L)&~0x40000L));
+        var child=popup.AppWindow;
+        child.IsShownInSwitchers=false;
+        if(child.Presenter is OverlappedPresenter presenter){
+            presenter.IsResizable=false;presenter.IsMaximizable=false;presenter.IsMinimizable=false;
+            presenter.SetBorderAndTitleBar(true,false);presenter.IsAlwaysOnTop=floating;
+        }
+        var work=DisplayArea.GetFromWindowId(AppWindow.Id,DisplayAreaFallback.Primary).WorkArea;
+        var size=AppWindow.Size;var pos=AppWindow.Position;
+        int w=Math.Min(work.Width,(int)Math.Ceiling(380*scale)),h=Math.Min(work.Height,(int)Math.Ceiling(425*scale));
+        int popupX=Math.Clamp(pos.X+(size.Width-w)/2,work.X,work.X+work.Width-w);
+        int popupY=Math.Clamp(pos.Y+(size.Height-h)/2,work.Y,work.Y+work.Height-h);
+        child.MoveAndResize(new RectInt32(popupX,popupY,w,h));
+        qrWindow=popup;
+        copy.Click+=(_,_)=>{var data=new DataPackage();data.SetText(q.Url);Clipboard.SetContent(data);};
+        stop.Click+=(_,_)=>{engine.LAN(false);Refresh();popup.Close();};
+        close.Click+=(_,_)=>popup.Close();
+        popup.Closed+=(_,_)=>{if(qrWindow==popup)qrWindow=null;};
+        popup.Activate();
+        child.MoveAndResize(new RectInt32(popupX,popupY,w,h));
     }
     void OpenMixer(){
         if(mixerOpen){mixerFlyout?.Hide();return;}
@@ -325,7 +402,7 @@ public sealed class MainWindow : Window
     }
     void RefreshMixer(){
         if(mixerCards==null)return;
-        var sig=string.Join(",",snapshot.Sources.Select(m=>m.Id));
+        var sig=string.Join(",",snapshot.Sources.Select(m=>m.Id+":"+m.Key));
         if(sig!=sourceSignature){
             sourceSignature=sig;cards.Clear();mixerCards.Children.Clear();
             foreach(var m in snapshot.Sources){var c=new Card(m,engine);cards.Add(m.Id,c);mixerCards.Children.Add(c.Root);}
@@ -333,27 +410,37 @@ public sealed class MainWindow : Window
         foreach(var m in snapshot.Sources)if(cards.TryGetValue(m.Id,out var card))card.Update(m);
     }
     sealed class Card{
-        public Border Root{get;} readonly TextBlock state,volumeLabel;
-        readonly ProgressBar meter;readonly Slider volume;readonly Engine engine;Mic mic;
+        public Border Root{get;}
+        readonly TextBlock state,sensitivityLabel,title,device,feedback;
+        readonly ProgressBar meter;readonly Slider sensitivity;readonly Engine engine;Mic mic;
+        bool updating;
         public Card(Mic m,Engine e){
-            mic=m;engine=e;var stack=new StackPanel{Width=175,Spacing=5};
-            var title=new TextBlock{Text=m.Name,FontSize=15,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold};
-            stack.Children.Add(title);state=Text("",11);stack.Children.Add(state);
-            volumeLabel=Text("",12);volume=MakeSlider(m.Gain);
-            stack.Children.Add(volumeLabel);stack.Children.Add(volume);
-            meter=new ProgressBar{Minimum=0,Maximum=1,Height=4};
-            stack.Children.Add(meter);
-            AutomationProperties.SetName(volume,m.Name+" volumen");
+            mic=m;engine=e;var stack=new StackPanel{Width=205,Spacing=5};
+            title=new TextBlock{Text=m.Name,FontSize=15,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
+            stack.Children.Add(title);
+            device=Text(m.Device,11);device.Opacity=.7;stack.Children.Add(device);
+            state=Text("",11);stack.Children.Add(state);
+            var rename=new TextBox{PlaceholderText="Nombre personalizado",MaxLength=40,Text=m.Name};
+            rename.IsEnabled=!string.IsNullOrEmpty(m.Key);
+            var save=new Button{Content="Guardar nombre",IsEnabled=rename.IsEnabled};
+            stack.Children.Add(rename);stack.Children.Add(save);
+            stack.Children.Add(Text("Volumen  100 %",12));
+            sensitivityLabel=Text("",12);sensitivity=new Slider{Minimum=0,Maximum=1,StepFrequency=.01,Value=m.Gain,IsThumbToolTipEnabled=false};
+            stack.Children.Add(sensitivityLabel);stack.Children.Add(sensitivity);
+            meter=new ProgressBar{Minimum=0,Maximum=1,Height=4};stack.Children.Add(meter);
+            feedback=Text("",11);feedback.Visibility=Visibility.Collapsed;stack.Children.Add(feedback);
+            AutomationProperties.SetName(rename,"Nombre del dispositivo");
+            AutomationProperties.SetName(sensitivity,m.Name+" sensibilidad");
             AutomationProperties.SetName(meter,"Nivel de entrada");
-            volume.ValueChanged+=(_,_)=>Set();Labels();Update(m);
+            save.Click+=(_,_)=>{var r=engine.Rename(mic.Id,rename.Text);feedback.Text=r.Ok?"Nombre guardado.":r.Error??"No se pudo guardar";feedback.Visibility=Visibility.Visible;};
+            sensitivity.ValueChanged+=(_,_)=>{if(updating)return;mic.Gain=(float)sensitivity.Value;var r=engine.Set(mic);if(!r.Ok){feedback.Text=r.Error??"No se pudo guardar";feedback.Visibility=Visibility.Visible;}Labels();};
+            Labels();Update(m);
             Root=new Border{Padding=new Thickness(12),CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(1),Child=stack};
             if(Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush",out var bg)&&bg is Brush brush)Root.Background=brush;
             if(Application.Current.Resources.TryGetValue("CardStrokeColorDefaultBrush",out var br)&&br is Brush border)Root.BorderBrush=border;
         }
-        static Slider MakeSlider(double value)=>new(){Minimum=0,Maximum=1,StepFrequency=.01,Value=value,IsThumbToolTipEnabled=false};
-        void Set(){mic.Gain=(float)volume.Value;engine.Set(mic);Labels();}
-        void Labels(){volumeLabel.Text=$"Volumen  {volume.Value:P0}";}
+        void Labels(){sensitivityLabel.Text=$"Sensibilidad  {sensitivity.Value:P0}";}
         static double Level(float x)=>x<=.001?0:Math.Clamp((20*Math.Log10(x)+60)/60,0,1);
-        public void Update(Mic m){state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);}
+        public void Update(Mic m){mic=m;title.Text=m.Name;device.Text=m.Device;state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);updating=true;sensitivity.Value=m.Gain;updating=false;Labels();}
     }
 }

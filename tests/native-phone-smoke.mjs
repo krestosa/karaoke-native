@@ -5,7 +5,7 @@ const exe=resolve(process.argv[2]),adb=process.argv[3];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const sh=(...a)=>execFileSync(adb,['shell',...a],{encoding:'utf8',timeout:15000,windowsHide:true,stdio:['ignore','pipe','pipe']});
 function ui(){sh('uiautomator','dump','/sdcard/karaoke-native-test.xml');try{return sh('cat','/sdcard/karaoke-native-test.xml');}finally{sh('rm','-f','/sdcard/karaoke-native-test.xml');}}
-function node(xml,label){for(const n of xml.match(/<node\b[^>]*>/g)||[]){if(!n.includes('text="'+label+'"'))continue;const b=n.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);if(b)return [(+b[1]+ +b[3])>>1,(+b[2]+ +b[4])>>1];}}
+function node(xml,label){for(const n of xml.match(/<node\b[^>]*>/g)||[]){if(!n.includes('text="'+label+'"')&&!n.includes('content-desc="'+label+'"'))continue;const b=n.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);if(b)return [(+b[1]+ +b[3])>>1,(+b[2]+ +b[4])>>1];}}
 function tap(xml,label){const p=node(xml,label);if(!p)return false;sh('input','tap',...p.map(String));return true;}
 let server,out='',err='',active=false;
 async function until(fn,ms=10000){const end=Date.now()+ms;while(Date.now()<end){const v=fn();if(v)return v;await sleep(100);}throw Error('Timeout');}
@@ -17,7 +17,7 @@ try{
  await sleep(600);
  const permission=sh('dumpsys','package','com.karaoke.mic').match(/android.permission.RECORD_AUDIO: granted=(true|false)/)?.[1];
  if(permission!=='true'){
-   xml=ui();assert(xml.includes('Karaoke Mic'),'No app-specific microphone permission dialog');
+   xml=ui();assert(xml.includes('Karaoke'),'No app-specific microphone permission dialog');
    assert(tap(xml,'While using the app')||tap(xml,'Mientras se usa la app')||tap(xml,'Mientras usas la app')||tap(xml,'Allow')||tap(xml,'Solo esta vez'),'No permission button');
  }
  const pid=sh('pidof','com.karaoke.mic').trim();

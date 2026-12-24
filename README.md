@@ -1,41 +1,31 @@
-# Karaoke Native 0.24
+# Karaoke — 0.29
 
-Monitor de micrófonos para Windows 10 (19041 o posterior) y Windows 11 x64. La interfaz distribuida usa WinUI 3 real (Windows App SDK 1.8, .NET 8) y una biblioteca Rust con WASAPI directo y servidor LAN. Karaoke.exe es un único archivo distribuible autocontenido: el runtime se extrae automáticamente al primer arranque, sin instalador.
+Monitor de microfonos nativo para Windows 10 (19041+) y Windows 11 x64, con cliente Android 8.0+ (API 26). WinUI 3, Rust/WASAPI y Android Java. El EXE autocontenido incorpora la APK; no requiere instalador.
 
-## Uso
-- Activá el botón circular central para escuchar el micrófono local. El engranaje permite elegir dispositivos con los streams detenidos.
-- Pulsá el icono QR para activar el servidor local y escaneá el código con Chrome actualizado (Chromium 147+ para WebSocket Local Network Access).
-- Abrí la página HTTPS, pulsá Activar micrófono y permití micrófono y acceso a la red local. PC y teléfonos deben estar en la misma red privada de confianza.
-- Hasta cuatro teléfonos, además de la entrada PC. El visualizador combina los niveles de actividad local y Wi-Fi; el mezclador muestra los niveles de cada fuente.
-- La página requiere Internet al cargar desde GitHub Pages. El audio se transmite directamente por LAN; no va a GitHub. No se garantiza compatibilidad con Safari ni navegadores antiguos.
+## Uso actual
+
+- Descargar Karaoke.exe desde la Release v0.29 y ejecutarlo.
+- Activar el microfono de PC o pulsar el QR para conectar hasta cuatro telefonos en la misma LAN privada. Escanear con la app Karaoke o con la camara del telefono para abrir la pagina local de descarga/instalacion.
+- Android muestra los metadatos y la caratula publicados por Windows y puede mantener la captura activa con la pantalla bloqueada. Detener desde la notificacion o la interfaz.
+- El mezclador conserva el nombre personalizado y la sensibilidad por dispositivo. El volumen general de Karaoke permanece al 100%; no se modifica el volumen del sistema. Sensibilidad inicial 20%.
+- La salida WASAPI compartida permite reproducir musica externa junto con USB y Wi-Fi. La captura USB puede usar modo exclusivo. El filtro de proteccion atenúa tonos sostenidos y picos, pero no garantiza eliminar todo acople.
+- El QR usa una ventana nativa independiente; cerrar la ventana del QR no detiene LAN. Detener Wi-Fi o cerrar Karaoke libera los servidores.
 
 ## Redes y seguridad
-Página pública: https://krestosa.github.io/karaoke-mic/ (repositorio separado, solo frontend). WebSocket TCP 43822, restringido a IPv4 privada y Origin https://krestosa.github.io. No usa TLS en la conexión LAN, pero cada bloque PCM se cifra y autentica con AES-256-GCM; la clave aleatoria de sesión se incluye únicamente en el fragmento del QR y nunca se envía al servidor remoto ni por el socket. El servidor envía un desafío aleatorio por conexión y comprueba prueba de conocimiento de clave antes de admitir audio. Cada secuencia usa un nonce distinto; se rechazan repeticiones, paquetes alterados y clientes adicionales. Se limita tamaño de paquetes, conexiones y tasa. No se graba audio. Usar redes confiables, no compartir el QR. Un atacante activo de LAN puede interrumpir o retransmitir tráfico; no se garantiza autenticidad de mensajes de estado sin cifrar.
 
-Sin certificados locales, APK ni Android SDK. No se alteran firewall, router ni permisos de seguridad. Si Windows bloquea la conexión, autorizar Karaoke.exe en la red de confianza. No abrir puertos a Internet.
+Audio PCM mono 48 kHz por UDP 43822, autenticado mediante AES-GCM. HTTP TCP 43822 distribuye la APK y la pagina local; los metadatos usan HMAC-SHA256 y respuesta AES-GCM. No se graba audio ni se requieren servicios externos. Usar una LAN confiable, no compartir la clave del QR ni abrir puertos a Internet. Android puede requerir permiso de instalacion de APK. El cliente web historico de GitHub Pages es un proyecto separado y no es necesario.
 
-PCM mono 48 kHz sin compresión, bloques de 10 ms. AudioWorklet conectado directamente a un Web Worker por MessageChannel: transporte y cifrado fuera de la interfaz. El servidor mantiene colas acotadas, TCP_NODELAY y temporización multimedia de Windows. Se descarta una cola vencida en lugar de aumentar indefinidamente el retardo. Los indicadores muestran RTT de aplicación, profundidad de las colas del receptor y bloques descartados o ausentes (no latencia acústica de extremo a extremo). La latencia real depende del navegador, Wi-Fi y audio de PC; no se midió físicamente. Audio directo sin puerta de ruido ni filtros neuronales.
+## Compilacion
 
-## Interfaz nativa
+Requisitos: Rust MSVC, .NET SDK 8, JDK 17, Android build-tools 35, plataforma Android 35 y ZXing core 3.5.3. Desde la raiz:
 
-La ventana se implementa en ui/ con controles XAML de Microsoft: TitleBar, Button, Slider, ToggleSwitch, ComboBox, ContentDialog, Flyout y ScrollViewer. MicaBackdrop nativo, acento del sistema y estados de interacción del tema. El visualizador se dibuja con formas XAML y reloj fijo, sin panel ni marcador vertical. La ventana inicia en modo normal, 410 × 325 DIP, redimensionable; el switch de flotación activa el estilo de herramienta; la marca WS_EX_TOOLWINDOW permite a DeskPilot excluirla del mosaico. Configuración y mezcla son flyouts; el QR usa un diálogo modal. Cada fuente tiene un slider de volumen y un medidor de entrada. Se eliminó la antigua interfaz egui del ejecutable Rust; éste queda como banco de pruebas de consola.
+1. Ejecutar android/build.cmd con las cuatro rutas indicadas en su encabezado, para generar KaraokeMic.apk (firma local de desarrollo).
+2. Ejecutar build.ps1 para generar target/winui-publish/Karaoke.exe.
+3. No incluir claves de firma, archivos de perfiles, target ni binarios generados en Git.
 
-## Compilación de la aplicación
+## Validacion de 0.29
 
-Requiere Rust MSVC y .NET SDK 8 en la máquina de desarrollo. Ejecutar build.ps1 desde el repositorio, que compila el motor y publica el único EXE en target/winui-publish/Karaoke.exe. La aplicación no requiere instalar .NET ni Windows App SDK; el runtime autocontenido extrae sus dependencias al directorio de extracción administrado por .NET. No se usa WebView.
-
-## Pruebas
-cargo fmt --check
-cargo test --release --locked -- --nocapture
-cargo build --release --locked
-target/release/karaoke-native.exe --audio-test
-target/release/karaoke-native.exe --audio-test-direct
-target/release/karaoke-native.exe --period-test
-target/release/karaoke-native.exe --lan-test
-node tests/browser-smoke.mjs target/release/karaoke-native.exe <ruta Chromium>
-node tests/phone-smoke.mjs target/release/karaoke-native.exe <ruta adb.exe> (teléfono conectado, Brave visible; usa salida silenciada y detiene la captura al terminar)
-
-El test del navegador visita GitHub Pages realmente, concede permisos ordinarios en un perfil aislado, usa audio sintético y verifica recepción de PCM en Rust y cierre. No ignora errores de certificado. Pruebas de cuatro clientes sintéticos, clave incorrecta, quinto cliente rechazado, manipulación de paquetes y cierre. El audio de prueba va a salida silenciada. Se verificó captura y conexión en Moto G84 5G con Brave mediante ADB. En la prueba 0.8 se recibieron 1089 bloques, se procesaron 1077 y quedaron 12 en cola; 2 bloques ausentes, 0 tardíos, 0 underruns de salida. RTT observado 9 ms; separación máxima entre llegadas 106 ms. La cola adaptativa conserva ráfagas de hasta 120 ms de objetivo y tiene límite absoluto de 160 ms. Estos valores no representan latencia acústica total; no se ha medido latencia acústica ni se ha evaluado subjetivamente el canto. No se probó iOS.
+30 pruebas Rust, Clippy estricto y publicacion Release aprobados. Pruebas fisicas con Moto G84: reconocimiento de modelo y persistencia de alias/sensibilidad tras reconectar y reiniciar; persistencia de sensibilidad USB. Filtro de realimentacion probado con senales sinteticas. QR independiente comprobado; el desbordamiento visual en ventana muy pequena no quedo certificado. No se midio latencia acustica completa ni se probo Samsung fisicamente. El modo compartido reemplaza el modo exclusivo predeterminado de versiones anteriores. El historial siguiente describe versiones anteriores, no instrucciones de uso actuales.
 
 ## Historial de versiones (las descripciones anteriores a 0.18 no reflejan el backend actual)
 
@@ -144,3 +134,35 @@ Diagnóstico AAudio en `android/diagnostics/aaudio`: NDK r27c oficial, archivo W
 Modo predeterminado de baja latencia para la salida WASAPI, con alternativa compartida en Configuración > Salida exclusiva. Solo se cambia el modo con todas las entradas detenidas. La salida exclusiva reserva el endpoint para Karaoke: otras aplicaciones pueden no reproducir música, y no se puede iniciar a la vez el monitor USB y el receptor LAN, que usan clientes de salida separados. Cuatro fuentes LAN siguen disponibles. Para música externa y USB+LAN simultáneos, desactivar Salida exclusiva; no se modifica la configuración global de Windows. En modo exclusivo no se degrada silenciosamente a compartido si el período negociado es de 5 ms o más o si la apertura falla. El modo compartido conserva los mecanismos de compatibilidad anteriores. Android 0.23 no requiere una nueva APK.
 
 Realtek: PCM16, 44100 Hz, 132 muestras por período exclusivo (2.993 ms); latencia de salida GetStreamLatency 2.993 ms. El render LAN usa eventos WASAPI y MMCSS, adaptación de frecuencia de 48 a 44.1 kHz, reserva limitada y consumidor de ring buffer. Prueba final de cuatro fuentes con salida exclusiva y clientes sintéticos 5/10 ms: 4800 bloques internos recibidos, 4710 reproducidos al cierre, 2 faltantes, 38 tardíos, 0 underruns y 0 descartes del renderizador; cola de salida máxima observada 4.062 ms y remanente instantáneo 0.812 ms. Dos ensayos previos también tuvieron cero underruns y drops. Prueba USB exclusiva: entrada 3 ms, salida 2.993 ms, latencia combinada declarada 5.993 ms, cola de software media antes/después 7.93/4.94 ms, sin discontinuidades ni pérdidas en régimen; durante arranque un underrun, 105 muestras silenciosas, 442 descartes de captura. Prueba compartida: cuatro fuentes, cero pérdidas declaradas/underruns/drops, salida 11 ms. El período, la latencia declarada por el controlador y la cola de software son magnitudes distintas, no una certificación de menos de 5 ms acústicos extremo a extremo. Los dos intentos físicos Android con el nuevo receptor no encontraron el botón de captura en primer plano; no se completó ese ensayo. UI del EXE portable: modo exclusivo inicialmente activo, USB muestra 3 ms de entrada y 2.99 ms de salida, inicio y cierre de UDP, selección compartida y micrófono compartido funcional. 10 tests por banco y Clippy estricto aprobados. Git conserva la documentación de resultados y límites.
+
+## Android universal 0.24
+
+APK Java/DEX sin bibliotecas nativas ni dependencia de marca, minSdk 26, targetSdk 35. VOICE_PERFORMANCE desde API 29, UNPROCESSED cuando se anuncia, VOICE_RECOGNITION y MIC como alternativas. Se intenta PCM16 mono a 48000 Hz con buffer corto y luego minimo soportado; si no se logra abrir e iniciar, se prueban las mismas fuentes a 44100 Hz. Conversion continua 147:160 solamente en 44.1 kHz, sin alterar datagramas PCM16 de 144 muestras a 48 kHz ni protocolo AES-GCM. Seleccion por apertura efectiva, no garantia de la ruta mas rapida del HAL. No requiere root ni modificaciones del firmware.
+
+Captura: test Java de 1.44 millones de muestras sin deriva, ruta directa y PCM negativo aprobados. Dos ensayos fisicos automaticos en Moto G84, y uno de respaldo con fuente invalida deliberada y MIC 44100 Hz, todos con cero underruns/drops/errors. APK final versionCode 24 instalada y probada: fuente 10, 48000 Hz, edad estimada 2.43/11.96/20.47 ms, RTT 9.4 ms, 7218 bloques recibidos, 9 missing, 79 late, cola maxima de salida 4.291 ms, cero underruns/drops/errors. El HAL del G84 sigue en 960 muestras (20 ms). No se midio latencia acustica y no se certifica menos de 5 ms. Samsung no conectado para prueba fisica. APK original 0.23 conservada en target/android-universal-r1. La APK 0.24 no incluye binarios de diagnostico ni fuentes invalidas.
+
+## Android UI 0.25
+
+Interfaz nativa inspirada en WinUI: onda de amplitud PCM real, boton circular, iconos de configuracion, QR, enlace y metricas; tema del sistema y acento dinamico desde API 31. Preferencias de metricas y pantalla encendida, sin persistir la clave de emparejamiento. La visualizacion se actualiza por el reloj de UI sin bloquear el hilo de captura. No se altera el formato ni el transporte de audio.
+
+APK final versionCode 25, minSdk 26. Compilada, firma verificada e instalada en Moto G84. Corregido un fallo de inicializacion de WindowInsets; prueba instrumentada de layout, controles accesibles, alternancia de metricas y guardia de emparejamiento aprobada. Revisada captura renderizada de la vista propia. El telefono estaba bloqueado: no se repitio la prueba UDP de extremo a extremo ni la interaccion fisica con los dialogos. No se certifica tema claro o Samsung por prueba fisica. APK previa en target/android-ui-r1/KaraokeMic-0.24-backup.apk.
+
+## QR, instalacion y emparejamiento local 0.26
+
+Windows genera un QR HTTP local /join con clave de sesion en el fragmento (no viaja en el request HTTP), quiet zone de cuatro modulos y modulos alineados al pixel fisico. Android acepta ese enlace y el esquema karaoke anterior, valida IP privada, puerto y clave. El lector usa camara trasera, preview ajustado a la proporcion y orientacion negociadas, enfoque continuo o automatico y ZXing con TRY_HARDER, imagen completa/recorte central e inversion. No inicia la captura sin el control de microfono.
+
+Karaoke.exe incorpora la APK firmada en el motor Rust mediante include_bytes. Para compilar desde una copia limpia, generar primero KaraokeMic.apk con android/build.cmd y luego compilar/publicar Windows. Al activar LAN sirve HTTP TCP 43822 en la misma IP privada que UDP; no cambia el canal de audio. Solo GET/HEAD, limite de encabezados, plazo de lectura, Host exacto, rutas fijas, sin acceso al sistema de archivos, sin cookies ni recursos externos. El servidor se cierra al detener LAN. La pagina ofrece un Intent Android con fallback a la APK, descarga explicita y enlace alternativo. Android/browser puede exigir un toque o permiso de instalacion: no se puede garantizar lanzamiento silencioso por HTTP local. Usar una LAN de confianza; el HTTP de distribucion no tiene TLS, el audio sigue autenticado con AES-GCM.
+
+Validacion: 12 tests Rust por banco, Clippy estricto y publish Release aprobados. Pruebas Java de QR rotado, invertido y desplazado y rechazo de enlaces invalidos aprobadas. APK 0.26 instalada; camara fisica Moto G84 abrio 1280x720, orientacion 90. Descarga HTTP desde el EXE final exacta por SHA256, dialogo QR abierto mediante UI Automation, HTTP desde telefono y actualizacion de fragmento comprobadas. Navegador mostro solicitud de descarga al no estar instalada la app. Enlace implicito Android con APK instalada y UDP posterior aprobados (6018 recibidos, 5907 reproducidos, 0 underruns/drops/errors). El flujo de navegador con app instalada tuvo dialogos de descarga persistentes durante automatizacion y no queda certificado de punta a punta; no se verifico escaneo optico apuntando fisicamente a la pantalla ni Samsung. La captura del QR renderizado no se completo por cambios de ventana activa. Copias anteriores en target/qr-install-r1.
+
+## Windows: configuracion en vivo y entradas simultaneas
+
+USB y Wi-Fi pueden coexistir con salida WASAPI compartida; la preferencia exclusiva se restaura automaticamente cuando queda una sola entrada. El cambio de dispositivo o modo puede reiniciar los streams de audio brevemente, pero conserva la sesion LAN, su clave y los peers al cambiar solo la salida. Los selectores y switches permanecen habilitados y los errores de configuracion se muestran con restauracion del ajuste anterior cuando es posible. Los flyouts y ContentDialog comparten material Acrylic nativo con fallback del tema.
+
+Validacion: 24 pruebas Rust aprobadas (dos bancos), Clippy estricto, compilacion Release y publish aprobados. tests/live-settings-smoke.py con entrada fisica de PC y Android Moto G84 paso el cambio de entrada/salida durante LAN, conservacion del peer y su ganancia, coexistencia en ambos ordenes, vuelta a exclusiva, cierre TCP/UDP al detener Wi-Fi con USB activo y dispose completo. UI Automation comprobo selectores y switches habilitados, cambios de switches, Detener Wi-Fi y cierre de la ventana sin listeners TCP/UDP 43822. El EXE final con material unificado tambien paso apertura QR, configuracion y cierre. No se midio continuidad acustica ni latencia del modo simultaneo; no se garantiza menos de 5 ms. APK 0.26 sin cambios.
+
+## Multimedia y captura con pantalla bloqueada (Android 0.28)
+
+Windows obtiene metadatos y carátula de GSMTC por eventos, prioriza una sesión en reproducción y resuelve el nombre de la app desde AppsFolder cuando es necesario. Android recibe exclusivamente los datos publicados por Windows mediante TCP local separado del audio: HMAC-SHA256 con clave derivada, respuesta AES-GCM autenticada y carátula JPEG acotada a 256 px. La vista se oculta cuando no hay título y no inventa datos faltantes. Android conserva el micrófono en un servicio de primer plano con notificación, acción Detener y wakelock parcial; no reinicia captura automáticamente.
+
+Pruebas: 26 casos Rust aprobados en dos bancos, Clippy estricto y publicación Release; sesión nativa de prueba con título/artista/álbum y carátula de 256x256 comprobada en EXE final y renderizada físicamente en Moto G84. Con keyguard activo y pantalla apagada, 4007 paquetes adicionales en 12 s, mismo peer y servicio foreground activo. Al detener LAN se cerró el servicio y los listeners TCP/UDP. No se midió latencia acústica ni se probó Samsung. Spotify depende de que publique la sesión al sistema. Para música externa durante captura debe usarse salida compartida.

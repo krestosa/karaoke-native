@@ -24,18 +24,23 @@ internal sealed class Engine : IDisposable
     public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
     public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
     public Result Set(Mic mic)=>Read<Result>(karaoke_controls(handle,mic.Id,mic.Gain));
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_rename(IntPtr p,ulong id,byte[] data,nuint len);
+    public Result Rename(ulong id,string name){var data=System.Text.Encoding.UTF8.GetBytes(name);return Read<Result>(karaoke_rename(handle,id,data,(nuint)data.Length));}
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_exclusive_output(IntPtr p,int on);
     public Result ExclusiveOutput(bool on)=>Read<Result>(karaoke_exclusive_output(handle,on?1:0));
     public void Fast(bool on)=>karaoke_fast(handle,on?1:0);
     public Devices Devices(bool refresh=false)=>Read<Devices>(karaoke_devices(handle,refresh?1:0));
     public Result Select(int input,int output)=>Read<Result>(karaoke_select(handle,(nuint)input,(nuint)output));
     public Qr Qr()=>Read<Qr>(karaoke_qr(handle));
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern void karaoke_media(IntPtr p,byte[] data,nuint length);
+    public void Media(byte[] data){if(handle!=IntPtr.Zero)karaoke_media(handle,data,(nuint)data.Length);}
     public void Dispose(){if(handle!=IntPtr.Zero){karaoke_free(handle);handle=IntPtr.Zero;}}
 }
 internal sealed class Result { public bool Ok{get;set;} public string? Error{get;set;} }
 internal sealed class Mic
 {
     public ulong Id{get;set;} public string Name{get;set;}=""; public bool Active{get;set;}
+    public string Device{get;set;}=""; public string Key{get;set;}="";
     public float Gain{get;set;}
     public float Raw{get;set;} public float Filtered{get;set;}
 }

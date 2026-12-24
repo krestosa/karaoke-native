@@ -1,81 +1,225 @@
 package com.karaoke.mic;
+
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
-import android.view.View;
-import android.view.WindowManager;
+import android.view.*;
 import android.widget.*;
 
 public final class MainActivity extends Activity {
-    private TextView state,server;
-    private EditText pairing;
-    private Button button;
-    private ProgressBar meter;
+    private Ui ui;
+    private WaveView wave;
+    private PlayingCard playing;
+    private MediaClient idleMedia;
+    private int mediaGeneration;
+    private boolean visible,pendingStart;
+    private TextView state,server,metrics,action;
+    private ImageButton mic,metricButton;
     private MicSender sender;
     private String host;
-    private int port,generation;
+    private int port;
     private byte[] secret;
-    private static final int BG=0xff16191c,FG=0xffecf0f3,MUTED=0xffa6b0b8;
-    private int dp(float x){return (int)(x*getResources().getDisplayMetrics().density+0.5f);}
-    private TextView text(String t,int size,int color){TextView v=new TextView(this);v.setText(t);v.setTextSize(size);v.setTextColor(color);return v;}
-    private void space(LinearLayout box,int h){View v=new View(this);box.addView(v,new LinearLayout.LayoutParams(1,dp(h)));}
+    private boolean showMetrics,keepAwake,connected;
+    private SharedPreferences preferences;
+
     @Override protected void onCreate(Bundle saved){
-        super.onCreate(saved);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);
-        LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(24),dp(48),dp(24),dp(32));scroll.addView(box);
-        if(android.os.Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());box.setPadding(dp(24)+bars.left,dp(24)+bars.top,dp(24)+bars.right,dp(24)+bars.bottom);return insets;});
-        TextView title=text("Karaoke Mic",30,FG);title.setTypeface(null,Typeface.BOLD);box.addView(title);space(box,10);
-        box.addView(text("Micrófono directo por red local",16,MUTED));space(box,30);
-        state=text("Sin conectar",16,FG);box.addView(state);space(box,10);
-        server=text("Emparejá con el QR de Karaoke o pegá el enlace.",14,MUTED);box.addView(server);space(box,18);
-        meter=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);meter.setMax(100);box.addView(meter,new LinearLayout.LayoutParams(-1,dp(12)));space(box,20);
-        button=new Button(this);button.setText("Activar micrófono");button.setAllCaps(false);box.addView(button,new LinearLayout.LayoutParams(-1,dp(56)));button.setOnClickListener(v->toggle());space(box,20);
-        Button scan=new Button(this);scan.setAllCaps(false);scan.setText("Escanear QR");box.addView(scan);scan.setOnClickListener(v->{if(sender!=null)stop();startActivityForResult(new Intent(this,ScanActivity.class),2);});
-        space(box,8);
-        pairing=new EditText(this);pairing.setSingleLine(true);pairing.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);pairing.setHint("Enlace de emparejamiento");pairing.setSaveEnabled(false);box.addView(pairing);
-        Button apply=new Button(this);apply.setAllCaps(false);apply.setText("Usar enlace");box.addView(apply);apply.setOnClickListener(v->apply(Uri.parse(pairing.getText().toString().trim())));
-        space(box,24);box.addView(text("UDP directo · AES-GCM · Sin grabación\nLa captura se detiene al salir de la app.",13,MUTED));
-        setContentView(scroll);handle(getIntent());
+        super.onCreate(saved);
+        ui=new Ui(this);
+        preferences=getSharedPreferences("appearance",MODE_PRIVATE);
+        showMetrics=preferences.getBoolean("metrics",false);
+        keepAwake=preferences.getBoolean("awake",true);
+        screenPolicy();
+        ScrollView scroll=new ScrollView(this);
+        scroll.setFillViewport(true);scroll.setBackgroundColor(ui.bg);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        scroll.addView(root,new ScrollView.LayoutParams(-1,-1));
+        int side=getResources().getConfiguration().screenWidthDp<340?12:20;
+        UiInsets.apply(this,root,side,14,side,20,ui.dark);
+
+        LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title=ui.text("Karaoke",22,ui.fg);
+        title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        TextView platform=ui.text("Android",13,ui.muted);header.addView(platform);
+        root.addView(header,new LinearLayout.LayoutParams(-1,-2));
+        playing=new PlayingCard(ui);root.addView(playing,new LinearLayout.LayoutParams(-1,-2));
+
+        LinearLayout center=new LinearLayout(this);center.setOrientation(LinearLayout.VERTICAL);center.setGravity(Gravity.CENTER);
+        wave=new WaveView(ui);
+        int waveHeight=getResources().getConfiguration().screenHeightDp<420?84:180;
+        center.addView(wave,new LinearLayout.LayoutParams(-1,ui.dp(waveHeight)));
+        state=ui.text("Sin conectar",17,ui.fg);state.setGravity(Gravity.CENTER);state.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        state.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        center.addView(state,new LinearLayout.LayoutParams(-1,-2));
+        server=ui.text("Escanea el QR de Karaoke en Windows",13,ui.muted);server.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams serverLp=new LinearLayout.LayoutParams(-1,-2);serverLp.topMargin=ui.dp(5);center.addView(server,serverLp);
+        metrics=ui.text("",12,ui.muted);metrics.setGravity(Gravity.CENTER);metrics.setLineSpacing(ui.dp(3),1f);
+        LinearLayout.LayoutParams metricLp=new LinearLayout.LayoutParams(-1,-2);metricLp.topMargin=ui.dp(12);center.addView(metrics,metricLp);
+        metrics.setVisibility(showMetrics?View.VISIBLE:View.GONE);metrics.setText("Sin captura activa");
+        root.addView(center,new LinearLayout.LayoutParams(-1,0,1));
+
+        LinearLayout controls=new LinearLayout(this);controls.setGravity(Gravity.CENTER);
+        ImageButton settings=ui.icon("settings","Configuración",false);
+        ImageButton qr=ui.icon("qr","Escanear QR",false);
+        mic=ui.icon("mic","Activar micrófono",true);
+        ImageButton link=ui.icon("link","Usar enlace",false);
+        metricButton=ui.icon("metrics","Mostrar métricas",false);
+        addIcon(controls,settings,48);addIcon(controls,qr,48);addIcon(controls,mic,72);addIcon(controls,link,48);addIcon(controls,metricButton,48);
+        LinearLayout.LayoutParams controlsLp=new LinearLayout.LayoutParams(-1,-2);controlsLp.topMargin=ui.dp(24);root.addView(controls,controlsLp);
+        action=ui.text("Activar micrófono",13,ui.muted);action.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams actionLp=new LinearLayout.LayoutParams(-1,-2);actionLp.topMargin=ui.dp(8);root.addView(action,actionLp);
+        action.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+        settings.setOnClickListener(v->settings());
+        qr.setOnClickListener(v->{if(sender!=null||pendingStart)stop();startActivityForResult(new Intent(this,ScanActivity.class),2);});
+        mic.setOnClickListener(v->toggle());
+        link.setOnClickListener(v->manual());
+        metricButton.setOnClickListener(v->setMetrics(!showMetrics));
+        setContentView(scroll);setMetrics(showMetrics);
+        Object retained=getLastNonConfigurationInstance();
+        if(retained instanceof Pairing){Pairing p=(Pairing)retained;host=p.host;port=p.port;secret=p.secret;server.setText(host+":"+port+" · UDP");state.setText("Listo para conectar");}
+        handle(getIntent());
+    }
+    private static final class Pairing {
+        final String host;final int port;final byte[] secret;
+        Pairing(String host,int port,byte[] secret){this.host=host;this.port=port;this.secret=secret;}
+    }
+    @Override public Object onRetainNonConfigurationInstance(){return secret==null?null:new Pairing(host,port,secret);}
+    private void addIcon(LinearLayout bar,ImageButton button,int size){
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(ui.dp(size),ui.dp(size));lp.leftMargin=ui.dp(2);lp.rightMargin=ui.dp(2);bar.addView(button,lp);
+    }
+    private void screenPolicy(){
+        if(keepAwake)getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+    private void setMetrics(boolean value){
+        showMetrics=value;metrics.setVisibility(value?View.VISIBLE:View.GONE);
+        String label=value?"Ocultar métricas":"Mostrar métricas";
+        metricButton.setContentDescription(label);metricButton.setTooltipText(label);
+        metricButton.setAlpha(value?1f:.68f);
+        preferences.edit().putBoolean("metrics",value).apply();
+    }
+    private void settings(){
+        ContextThemeWrapper theme=new ContextThemeWrapper(this,ui.dialogTheme());
+        LinearLayout panel=new LinearLayout(theme);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(ui.dp(24),ui.dp(8),ui.dp(24),ui.dp(8));
+        Switch show=new Switch(theme);show.setText("Mostrar métricas");show.setTextColor(ui.fg);show.setMinHeight(ui.dp(52));show.setChecked(showMetrics);
+        panel.addView(show,new LinearLayout.LayoutParams(-1,-2));show.setOnCheckedChangeListener((v,checked)->setMetrics(checked));
+        Switch awake=new Switch(theme);awake.setText("Mantener pantalla encendida");awake.setTextColor(ui.fg);awake.setMinHeight(ui.dp(52));awake.setChecked(keepAwake);
+        panel.addView(awake,new LinearLayout.LayoutParams(-1,-2));awake.setOnCheckedChangeListener((v,checked)->{keepAwake=checked;screenPolicy();preferences.edit().putBoolean("awake",checked).apply();});
+        TextView info=ui.text("Entrada automática · PCM 48 kHz\nUDP local cifrado · Sin grabación\nLa captura continúa con pantalla bloqueada. Detenla desde la notificación o el micrófono.",13,ui.muted);info.setLineSpacing(ui.dp(4),1f);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=ui.dp(16);panel.addView(info,lp);
+        new AlertDialog.Builder(this,ui.dialogTheme()).setTitle("Configuración").setView(panel).setPositiveButton("Cerrar",null).show();
+    }
+    private void manual(){
+        if(sender!=null||pendingStart||CaptureService.current!=null){state.setText("Detén el micrófono antes de emparejar.");return;}
+        ContextThemeWrapper theme=new ContextThemeWrapper(this,ui.dialogTheme());
+        LinearLayout panel=new LinearLayout(theme);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(ui.dp(24),ui.dp(8),ui.dp(24),ui.dp(4));
+        TextView hint=ui.text("Pega el enlace de emparejamiento de la app de Windows.",14,ui.muted);panel.addView(hint);
+        EditText input=new EditText(theme);input.setSingleLine(true);input.setTextColor(ui.fg);input.setHintTextColor(ui.muted);input.setHint("karaokemic://join…");
+        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);input.setSaveEnabled(false);
+        panel.addView(input,new LinearLayout.LayoutParams(-1,-2));
+        AlertDialog dialog=new AlertDialog.Builder(this,ui.dialogTheme()).setTitle("Conectar por enlace").setView(panel)
+            .setNegativeButton("Cancelar",null).setPositiveButton("Conectar",null).create();
+        dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+            if(apply(Uri.parse(input.getText().toString().trim())))dialog.dismiss();
+            else input.setError("Enlace inválido");
+        }));
+        dialog.show();
     }
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);handle(intent);}
     private void handle(Intent intent){if(intent!=null&&intent.getData()!=null)apply(intent.getData());}
-    private void apply(Uri uri){
-        if(sender!=null){state.setText("Detené el micrófono antes de emparejar.");return;}
+    private boolean apply(Uri uri){
+        if(sender!=null||pendingStart||CaptureService.current!=null){state.setText("Detén el micrófono antes de emparejar.");return false;}
         try{
-            if(!"karaokemic".equals(uri.getScheme())||!"join".equals(uri.getHost()))throw new IllegalArgumentException();
-            String h=uri.getQueryParameter("host"),p=uri.getQueryParameter("port"),k=uri.getQueryParameter("key");
-            if(h==null||!h.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||k==null||!k.matches("[0-9a-fA-F]{64}"))throw new IllegalArgumentException();
-            String[] ip=h.split("\\.");for(String x:ip)if(Integer.parseInt(x)>255)throw new IllegalArgumentException();
-            int a=Integer.parseInt(ip[0]),b=Integer.parseInt(ip[1]);
-            if(a!=10&&!(a==172&&b>=16&&b<=31)&&!(a==192&&b==168))throw new IllegalArgumentException();
-            int prt=Integer.parseInt(p);if(prt<1||prt>65535)throw new IllegalArgumentException();
-            byte[] key=new byte[32];for(int i=0;i<32;i++)key[i]=(byte)Integer.parseInt(k.substring(i*2,i*2+2),16);
-            host=h;port=prt;secret=key;pairing.setText("");server.setText(h+":"+port);state.setText("Listo para conectar");getIntent().setData(null);
-        }catch(Exception e){state.setText("Enlace inválido");}
+            PairingLink link=PairingLink.parse(uri.toString());
+            String h=link.host;int prt=link.port;byte[] key=link.secret;
+            stopIdleMedia();playing.update(null);host=h;port=prt;secret=key;server.setText(h+":"+port+" · UDP");state.setText("Listo para conectar");getIntent().setData(null);startIdleMedia();return true;
+        }catch(Exception e){state.setText("Enlace inválido");return false;}
     }
     @Override protected void onActivityResult(int code,int result,Intent data){super.onActivityResult(code,result,data);if(code==2&&result==RESULT_OK&&data!=null&&data.getData()!=null)apply(data.getData());}
     private void toggle(){
-        if(sender!=null){stop();return;}
-        if(secret==null){state.setText("Emparejá con la PC primero");return;}
+        if(sender!=null||pendingStart||CaptureService.current!=null){stop();return;}
+        if(secret==null){state.setText("Empareja con la PC primero");return;}
         if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},1);return;}
+        requestNotificationThenStart();
+    }
+    private void requestNotificationThenStart(){
+        if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED&&!preferences.getBoolean("notificationAsked",false)){
+            preferences.edit().putBoolean("notificationAsked",true).apply();
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},4);return;
+        }
         start();
     }
-    @Override public void onRequestPermissionsResult(int code,String[] p,int[] result){super.onRequestPermissionsResult(code,p,result);if(code==1&&result.length>0&&result[0]==PackageManager.PERMISSION_GRANTED)start();}
-    private void start(){
-        if(sender!=null||secret==null)return;
-        final int id=++generation;
-        button.setText("Detener micrófono");state.setText("Conectando…");
-        sender=new MicSender(this,host,port,secret,new MicSender.Listener(){
-            public void update(String message,int level){runOnUiThread(()->{if(id==generation){state.setText(message);meter.setProgress(level);}});}
-            public void ended(String message){runOnUiThread(()->{if(id==generation){sender=null;button.setText("Activar micrófono");meter.setProgress(0);state.setText(message==null?"Micrófono detenido":message);}});}
-        });
-        new Thread(sender,"Karaoke capture").start();
+    @Override public void onRequestPermissionsResult(int code,String[] p,int[] result){super.onRequestPermissionsResult(code,p,result);if(code==1&&result.length>0&&result[0]==PackageManager.PERMISSION_GRANTED)requestNotificationThenStart();else if(code==4)start();}
+    private void updateButton(boolean active){
+        String label=active?"Detener micrófono":"Activar micrófono";
+        mic.setContentDescription(label);mic.setTooltipText(label);action.setText(label);ui.style(mic,"mic",active,true);
     }
-    private void stop(){generation++;MicSender old=sender;sender=null;if(old!=null)old.stop();button.setText("Activar micrófono");meter.setProgress(0);state.setText("Micrófono detenido");}
-    @Override protected void onStop(){super.onStop();if(sender!=null)stop();}
+    private void start(){
+        if(sender!=null||pendingStart||secret==null)return;
+        pendingStart=true;
+        updateButton(true);state.setText("Conectando…");metrics.setText("Negociando captura");
+        stopIdleMedia();
+        try{
+            Intent intent=new Intent(this,CaptureService.class).putExtra("host",host).putExtra("port",port).putExtra("key",secret.clone());
+            startForegroundService(intent);
+        }catch(RuntimeException e){
+            pendingStart=false;updateButton(false);state.setText("No se pudo iniciar el servicio");startIdleMedia();
+        }
+    }
+    private void stop(){
+        CaptureService current=CaptureService.current;
+        if(current!=null){current.end(null);return;}
+        if(pendingStart)stopService(new Intent(this,CaptureService.class));
+        pendingStart=false;sender=null;connected=false;wave.bind(null);updateButton(false);metrics.setText("Sin captura activa");state.setText("Micrófono detenido");
+        startIdleMedia();
+    }
+    private void syncCapture(){
+        CaptureService current=CaptureService.current;
+        if(current==null){
+            if(sender!=null||pendingStart){
+                sender=null;pendingStart=false;connected=false;wave.bind(null);updateButton(false);
+                metrics.setText("Sin captura activa");
+                state.setText(CaptureService.lastEnd==null?"Micrófono detenido":CaptureService.lastEnd);
+            }
+            startIdleMedia();return;
+        }
+        pendingStart=false;stopIdleMedia();
+        if(sender!=current.sender){
+            sender=current.sender;host=current.host;port=current.port;secret=current.secret.clone();
+            wave.bind(sender);updateButton(true);server.setText(host+":"+port+" · UDP");
+        }
+        playing.update(current.track);
+        String message=current.status;
+        boolean live=message.startsWith("En directo");
+        connected=live;state.setText(live?"En directo":"Conectando…");
+        int first=message.indexOf(" | ");
+        metrics.setText(first>=0?message.substring(first+3).replace(" | "," · "):message);
+    }
+    private void stopIdleMedia(){
+        mediaGeneration++;
+        if(idleMedia!=null){idleMedia.stop();idleMedia=null;}
+    }
+    private void startIdleMedia(){
+        if(!visible||secret==null||pendingStart||CaptureService.current!=null||idleMedia!=null)return;
+        final int id=++mediaGeneration;
+        idleMedia=new MediaClient(host,port,secret,t->runOnUiThread(()->{
+            if(id==mediaGeneration&&visible&&CaptureService.current==null)playing.update(t);
+        }));
+    }
+    @Override protected void onStart(){
+        super.onStart();visible=true;CaptureService.observer=this::syncCapture;syncCapture();
+    }
+    @Override protected void onStop(){
+        visible=false;CaptureService.observer=null;stopIdleMedia();super.onStop();
+    }
 }

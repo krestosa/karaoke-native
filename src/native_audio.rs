@@ -122,6 +122,22 @@ unsafe fn select_device(
     }
     found.ok_or_else(|| "Dispositivo seleccionado no disponible".into())
 }
+#[allow(dead_code)] // UI engine only; diagnostic executable has no device profiles.
+pub fn input_id(selected: Option<&str>) -> Option<String> {
+    unsafe {
+        let _com = CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .ok()
+            .map(|_| Com);
+        let e: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = select_device(&e, eCapture, selected).ok()?;
+        let id = device.GetId().ok()?;
+        let value = id.to_string().ok();
+        CoTaskMemFree(Some(id.0.cast()));
+        value
+    }
+}
 // USB capture requests exclusive mode; render mode is explicitly selected.
 // A conservative friendly-name check avoids grabbing other microphones.
 unsafe fn is_usb_capture(device: &IMMDevice) -> bool {
@@ -462,6 +478,7 @@ unsafe fn run(
     m.max_quantum.store(quantum as u32, Relaxed);
     let mut bridge = Bridge::new();
     let mut resampler = Resampler::new(input.rate);
+    let mut guard = crate::dsp::FeedbackGuard::new();
     let (mut power, mut peak, mut count) = (0f32, 0f32, 0usize);
     let mut started = false;
     let mut settled = false;
@@ -563,6 +580,7 @@ unsafe fn run(
                     sum / input.channels as f32
                 };
                 resampler.push(sample, |v| {
+                    let v = guard.process(v);
                     if bridge.q.len() >= limit {
                         bridge.q.pop_front();
                         dropped += 1;
@@ -706,19 +724,20 @@ fn bridge_direct_and_bounded() {
 impl Native {
     pub fn start_remote(
         output: Option<String>,
-        gain: f32,
+        m: Arc<Metrics>,
+        exclusive: bool,
     ) -> R<(Self, Arc<Metrics>, HeapProducer<f32>, u32)> {
         let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
-        let m = Arc::new(Metrics::default());
-        m.set_gain(gain);
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
         let s = stop.clone();
         let metrics = m.clone();
         let worker = thread::Builder::new()
-            .name("karaoke-exclusive-render".into())
+            .name("karaoke-native-render".into())
             .spawn(move || {
-                let result = unsafe { run_remote(&s, &metrics, consumer, &tx, output.as_deref()) };
+                let result = unsafe {
+                    run_remote(&s, &metrics, consumer, &tx, output.as_deref(), exclusive)
+                };
                 if let Err(e) = result {
                     let _ = tx.try_send(Err(e));
                     metrics.errors.fetch_add(1, Relaxed);
@@ -742,6 +761,7 @@ unsafe fn run_remote(
     mut q: HeapConsumer<f32>,
     tx: &mpsc::SyncSender<R<u32>>,
     name: Option<&str>,
+    exclusive: bool,
 ) -> R<()> {
     CoInitializeEx(None, COINIT_MULTITHREADED)
         .ok()
@@ -749,17 +769,17 @@ unsafe fn run_remote(
     let _com = Com;
     let e: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
-    let output = endpoint(&e, eRender, name, true)?;
+    let output = endpoint(&e, eRender, name, exclusive)?;
     let render: IAudioRenderClient = output.client.GetService().map_err(err)?;
     let mut task = 0;
     let priority = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
         .or_else(|_| AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task))
         .ok()
         .map(Mmcss);
-    let frames = output.capacity;
+    let frames = output.period;
     let period_us = (frames as u64 * 1_000_000 / output.rate as u64) as u32;
     m.native_backend.store(1, Relaxed);
-    m.exclusive_output.store(1, Relaxed);
+    m.exclusive_output.store(output.exclusive as u32, Relaxed);
     m.mmcss.store(priority.is_some() as u32, Relaxed);
     m.output_period_us.store(period_us, Relaxed);
     m.endpoint_latency_us.store(
@@ -796,8 +816,20 @@ unsafe fn run_remote(
             continue;
         }
         last = std::time::Instant::now();
+        let padding = if output.exclusive {
+            0
+        } else {
+            output.client.GetCurrentPadding().map_err(err)?
+        };
+        let frames = output
+            .period
+            .saturating_sub(padding)
+            .min(output.capacity.saturating_sub(padding));
+        if frames == 0 {
+            continue;
+        }
         let mut dropped = 0;
-        let target = quantum as usize + 2;
+        let target = (frames as u64 * RATE as u64).div_ceil(output.rate as u64) as usize + 2;
         while q.len() > quantum as usize + 4 + 47 {
             q.pop();
             dropped += 1;
@@ -842,14 +874,25 @@ unsafe fn run_remote(
                 0.
             };
             gain += (requested - gain) * 0.004;
-            let v = ((sample * gain).clamp(-1., 1.) * 32767.).round() as i16;
+            let v = (sample * gain).clamp(-1., 1.);
             for c in 0..output.channels {
-                std::ptr::write_unaligned(ptr.cast::<i16>().add(i * output.channels + c), v);
+                if output.pcm16 {
+                    std::ptr::write_unaligned(
+                        ptr.cast::<i16>().add(i * output.channels + c),
+                        (v * 32767.).round() as i16,
+                    );
+                } else {
+                    std::ptr::write_unaligned(ptr.cast::<f32>().add(i * output.channels + c), v);
+                }
             }
         }
         render.ReleaseBuffer(frames, 0).map_err(err)?;
-        m.endpoint_padding_us.store(period_us, Relaxed);
+        m.endpoint_padding_us.store(
+            ((padding + frames) as u64 * 1_000_000 / output.rate as u64) as u32,
+            Relaxed,
+        );
         m.output_queue_after.store(q.len() as u32, Relaxed);
+        m.wake_mixer();
         m.output_frames.fetch_add(frames as u64, Relaxed);
         if !ready {
             m.output_silence.fetch_add(frames as u64, Relaxed);

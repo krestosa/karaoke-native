@@ -1,4 +1,10 @@
 use crate::audio::{Metrics, RemoteOutput};
+#[path = "media.rs"]
+pub mod media;
+#[path = "pairing.rs"]
+mod pairing;
+#[path = "profiles.rs"]
+pub mod profiles;
 use aes_gcm::{
     aead::{Aead, AeadInPlace},
     Aes256Gcm, KeyInit, Nonce, Tag,
@@ -84,21 +90,24 @@ impl Drop for RealtimeTiming {
 }
 
 struct Packet {
+    identity: Option<Arc<profiles::Identity>>,
     id: u64,
     seq: u32,
     samples: [i16; FRAME],
     arrived: Instant,
 }
 pub struct Source {
+    pub identity: Option<Arc<profiles::Identity>>,
     pub metrics: Metrics,
     pub customized: AtomicBool,
 }
 pub type Sources = Arc<Mutex<BTreeMap<u64, Arc<Source>>>>;
 impl Source {
-    fn new(m: &Metrics) -> Self {
+    fn new(m: &Metrics, identity: Option<Arc<profiles::Identity>>) -> Self {
         let metrics = Metrics::default();
-        metrics.set_gain(0.2);
+        metrics.set_gain(identity.as_ref().map_or(0.2, |d| profiles::get(&d.key).1));
         Self {
+            identity,
             metrics,
             customized: AtomicBool::new(m.independent_sources.load(Relaxed) != 0),
         }
@@ -120,6 +129,7 @@ struct Peer {
     excess_ticks: u32,
     low_latency: bool,
     source: Option<Arc<Source>>,
+    guard: crate::dsp::FeedbackGuard,
 }
 impl Peer {
     fn new(p: &Packet) -> Self {
@@ -139,6 +149,7 @@ impl Peer {
             excess_ticks: 0,
             low_latency: false,
             source: None,
+            guard: crate::dsp::FeedbackGuard::new(),
         }
     }
     fn set_low_latency(&mut self, low: bool) {
@@ -303,7 +314,7 @@ fn network(
     stop: Arc<AtomicBool>,
     count: Arc<AtomicUsize>,
     m: Arc<Metrics>,
-    mut out: HeapProducer<f32>,
+    (mut out, replacements): (HeapProducer<f32>, Receiver<HeapProducer<f32>>),
     mut history: HeapProducer<f32>,
     sources: Sources,
 ) {
@@ -315,6 +326,9 @@ fn network(
     let mut peak = 0.0f32;
     let mut n = 0;
     while !stop.load(Relaxed) {
+        while let Ok(next) = replacements.try_recv() {
+            out = next;
+        }
         let low = m.low_latency.load(Relaxed) != 0;
         for _ in 0..256 {
             let p = match rx.try_recv() {
@@ -332,7 +346,7 @@ fn network(
                     continue;
                 }
                 let mut peer = Peer::new(&p);
-                let source = Arc::new(Source::new(&m));
+                let source = Arc::new(Source::new(&m, p.identity.clone()));
                 if let Ok(mut map) = sources.lock() {
                     map.insert(p.id, source.clone());
                 }
@@ -363,7 +377,7 @@ fn network(
         // Drive production from the WASAPI consumption clock, not an independent
         // wall timer. Keep one callback plus half a block ready; never free-run.
         let quantum = m.output_quantum.load(Relaxed) as usize;
-        let desired = if low {
+        let desired = if low || m.exclusive_output.load(Relaxed) != 0 {
             (quantum.max(FRAME * 2)
                 + if m.exclusive_output.load(Relaxed) != 0 {
                     4
@@ -386,7 +400,7 @@ fn network(
                 if let Some(valid) = p.tick(&mut frame) {
                     for i in 0..FRAME {
                         raw[i] += frame[i];
-                        filtered[i] += frame[i] * gain;
+                        filtered[i] += p.guard.process(frame[i]) * gain;
                     }
                     active += 1;
                     if let Some(s) = p.source.as_ref() {
@@ -444,7 +458,8 @@ fn network(
                 n = 0;
             }
         } else {
-            thread::sleep(Duration::from_millis(1));
+            // The output consumer and packet receiver both signal this thread.
+            thread::park();
         }
     }
     count.store(0, Relaxed);
@@ -479,6 +494,7 @@ fn open(c: &Aes256Gcm, challenge: &[u8; 8], seq: u32, bytes: &[u8]) -> Option<Ve
 // retransmission or Internet service is involved. The receiver issues a
 // fresh challenge, preventing a replay from creating a new session.
 struct UdpPeer {
+    identity: Option<Arc<profiles::Identity>>,
     challenge: [u8; 8],
     hello: [u8; 8],
     seen: Instant,
@@ -500,7 +516,7 @@ fn decode_udp<'a>(
     wire: &'a mut [u8],
 ) -> Option<&'a [u8]> {
     let data_len = wire.len().checked_sub(16)?;
-    if !matches!(data_len, 288 | 480) {
+    if !matches!(data_len, 96 | 288 | 480) {
         return None;
     }
     let (pcm, tag) = wire.split_at_mut(data_len);
@@ -552,6 +568,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
                 let mut challenge = [0; 8];
                 OsRng.fill_bytes(&mut challenge);
                 UdpPeer {
+                    identity: None,
                     challenge,
                     hello,
                     seen: now,
@@ -577,15 +594,24 @@ fn native_udp(socket: UdpSocket, state: Shared) {
         if n < 12 || buf[4..12] != p.challenge {
             continue;
         }
-        if n == 28 && &buf[..4] == b"KMA2" {
-            if open(&c, &p.challenge, u32::MAX, &buf[12..n]).as_deref() != Some(&[]) {
+        if (28..=512).contains(&n) && &buf[..4] == b"KMA2" {
+            let Some(auth) = open(&c, &p.challenge, u32::MAX, &buf[12..n]) else {
                 continue;
-            }
+            };
+            let identity = if auth.is_empty() {
+                None
+            } else {
+                let Some(d) = profiles::phone(&auth) else {
+                    continue;
+                };
+                Some(Arc::new(d))
+            };
             if p.slot.is_none() {
                 let Some(guard) = slot(&state.active, MAX_PEERS) else {
                     continue;
                 };
                 p.slot = Some(guard);
+                p.identity = identity;
                 p.id = state.ids.fetch_add(1, Relaxed);
             }
             p.seen = now;
@@ -595,7 +621,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
             let _ = socket.send_to(&reply, addr);
             continue;
         }
-        if !matches!(n, 320 | 512) || &buf[..4] != b"KMD2" || p.slot.is_none() {
+        if !matches!(n, 128 | 320 | 512) || &buf[..4] != b"KMD2" || p.slot.is_none() {
             continue;
         }
         let seq = u32::from_be_bytes(buf[12..16].try_into().unwrap());
@@ -630,6 +656,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
             if state
                 .tx
                 .try_send(Packet {
+                    identity: p.identity.clone(),
                     id: p.id,
                     seq: base + index as u32,
                     samples: decode_pcm(chunk),
@@ -640,6 +667,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
                 state.metrics.late.fetch_add(1, Relaxed);
             }
         }
+        state.metrics.wake_mixer();
         if now.saturating_duration_since(p.ack) >= Duration::from_millis(100) {
             let mut reply = b"KMF2".to_vec();
             reply.extend(p.challenge);
@@ -715,6 +743,7 @@ fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
                     if state
                         .tx
                         .try_send(Packet {
+                            identity: None,
                             id,
                             seq: base + index as u32,
                             samples,
@@ -725,6 +754,7 @@ fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
                         state.metrics.late.fetch_add(1, Relaxed);
                     }
                 }
+                state.metrics.wake_mixer();
                 if ack.elapsed() > Duration::from_millis(100) {
                     let m = &state.metrics;
                     let report = format!(
@@ -785,9 +815,12 @@ pub struct Lan {
     pub output: RemoteOutput,
     pub history: HeapConsumer<f32>,
     pub url: String,
+    pub pairing_url: String,
     web_url: String,
     pub peers: Arc<AtomicUsize>,
     pub sources: Sources,
+    pub media: media::Feed,
+    replacements: mpsc::Sender<HeapProducer<f32>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
@@ -808,6 +841,22 @@ impl Lan {
     ) -> Result<Self, String> {
         Self::bind(lan_address()?, PORT, output, gain, false, exclusive)
     }
+    pub fn replace_output(
+        &mut self,
+        device: Option<&cpal::Device>,
+        exclusive: bool,
+    ) -> Result<(), String> {
+        self.output.release();
+        let m = self.output.metrics.clone();
+        let (output, producer) = RemoteOutput::start_with_metrics(device, exclusive, m.clone())?;
+        self.replacements
+            .send(producer)
+            .map_err(|_| "Mezclador no disponible")?;
+        m.errors.store(0, Relaxed);
+        self.output = output;
+        m.wake_mixer();
+        Ok(())
+    }
     fn bind(
         ip: Ipv4Addr,
         port: u16,
@@ -819,13 +868,11 @@ impl Lan {
         let udp = UdpSocket::bind(SocketAddrV4::new(ip, port))
             .map_err(|e| format!("Servidor UDP LAN: {e}"))?;
         let port = udp.local_addr().map_err(|e| e.to_string())?.port();
-        let listener = if web_diagnostic {
+        let listener = {
             let s = TcpListener::bind(SocketAddrV4::new(ip, port))
                 .map_err(|e| format!("Servidor de diagnóstico: {e}"))?;
             s.set_nonblocking(true).map_err(|e| e.to_string())?;
-            Some(s)
-        } else {
-            None
+            s
         };
         udp.set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(|e| e.to_string())?;
@@ -841,13 +888,16 @@ impl Lan {
             "karaokemic://join?host={ip}&port={port}&key={}",
             hex::encode(key)
         );
+        let pairing_url = format!("http://{ip}:{port}/join#{}", hex::encode(key));
         let stop = Arc::new(AtomicBool::new(false));
         let peers = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::sync_channel(256);
         let (s, c, m) = (stop.clone(), peers.clone(), output.metrics.clone());
         let sources: Sources = Arc::new(Mutex::new(BTreeMap::new()));
         let registry = sources.clone();
-        let worker = thread::spawn(move || network(rx, s, c, m, p, visual, registry));
+        let (replacements, incoming) = mpsc::channel();
+        let worker = thread::spawn(move || network(rx, s, c, m, (p, incoming), visual, registry));
+        let _ = output.metrics.mixer.set(worker.thread().clone());
         let state = Shared {
             stop: stop.clone(),
             key,
@@ -858,49 +908,57 @@ impl Lan {
         };
         let udp_state = state.clone();
         let udp = thread::spawn(move || native_udp(udp, udp_state));
-        let server = listener.map(|listener| {
-            thread::spawn(move || {
-                let connections = Arc::new(AtomicUsize::new(0));
-                let mut jobs: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
-                while !state.stop.load(Relaxed) {
-                    jobs.retain(|(_, j)| !j.is_finished());
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            if let Some(guard) = slot(&connections, 16) {
-                                let state = state.clone();
-                                if let Ok(handle) = stream.try_clone() {
-                                    jobs.push((
-                                        handle,
-                                        thread::spawn(move || {
-                                            let _guard = guard;
+        let media: media::Feed = Arc::new(Mutex::new(b"{}".to_vec()));
+        let feed = media.clone();
+        let server = Some(thread::spawn(move || {
+            let connections = Arc::new(AtomicUsize::new(0));
+            let mut jobs: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
+            while !state.stop.load(Relaxed) {
+                jobs.retain(|(_, j)| !j.is_finished());
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Some(guard) = slot(&connections, 16) {
+                            let state = state.clone();
+                            let feed = feed.clone();
+                            if let Ok(handle) = stream.try_clone() {
+                                jobs.push((
+                                    handle,
+                                    thread::spawn(move || {
+                                        let _guard = guard;
+                                        if web_diagnostic {
                                             serve(stream, state);
-                                        }),
-                                    ));
-                                }
+                                        } else {
+                                            pairing::serve(stream, &state.key, &feed);
+                                        }
+                                    }),
+                                ));
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10))
-                        }
-                        Err(_) => break,
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
                 }
-                drop(listener);
-                for (socket, _) in &jobs {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
-                for (_, job) in jobs {
-                    let _ = job.join();
-                }
-            })
-        });
+            }
+            drop(listener);
+            for (socket, _) in &jobs {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            for (_, job) in jobs {
+                let _ = job.join();
+            }
+        }));
         Ok(Self {
             output,
             history,
             url,
+            pairing_url,
             web_url,
             peers,
             sources,
+            media,
+            replacements,
             stop,
             worker: Some(worker),
             server,
@@ -912,6 +970,7 @@ impl Drop for Lan {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         if let Some(w) = self.worker.take() {
+            w.thread().unpark();
             let _ = w.join();
         }
         if let Some(w) = self.udp.take() {
@@ -1095,6 +1154,7 @@ pub fn native_test_server() -> Result<(), String> {
     lan.output.metrics.low_latency.store(1, Relaxed);
     use std::io::Write;
     println!("URL={}", lan.url);
+    println!("PAIRING_URL={}", lan.pairing_url);
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
@@ -1126,6 +1186,7 @@ mod tests {
         for _ in 0..5 {
             let now = Instant::now();
             let mut peer = Peer::new(&Packet {
+                identity: None,
                 id: 1,
                 seq: 0,
                 samples: [1799; FRAME],
@@ -1138,6 +1199,7 @@ mod tests {
                 let pcm = decode_udp(&c, &challenge, 0, &mut encrypted).unwrap();
                 for (index, chunk) in pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
                     assert!(peer.accept(Packet {
+                        identity: None,
                         id: 1,
                         seq: seq * 3 + index as u32,
                         samples: decode_pcm(chunk),
@@ -1235,7 +1297,7 @@ mod tests {
         let (fifth, ch) = connect(5);
         assert!(!auth(&fifth, &ch, true));
         for (index, (client, ch)) in clients.iter().enumerate() {
-            let size = if index % 2 == 0 { 288 } else { 480 };
+            let size = [96, 288, 480, 96][index];
             let mut msg = b"KMD2".to_vec();
             msg.extend(ch);
             msg.extend(0u32.to_be_bytes());
@@ -1252,7 +1314,7 @@ mod tests {
         }
         let mut ids = std::collections::BTreeSet::new();
         let mut counts = BTreeMap::new();
-        for _ in 0..16 {
+        for _ in 0..10 {
             let p = rx.recv_timeout(Duration::from_secs(1)).unwrap();
             let next = counts.entry(p.id).or_insert(0);
             assert_eq!(p.seq, *next);
@@ -1261,8 +1323,9 @@ mod tests {
             ids.insert(p.id);
         }
         assert_eq!(ids.len(), 4);
-        assert_eq!(counts.values().filter(|n| **n == 3).count(), 2);
-        assert_eq!(counts.values().filter(|n| **n == 5).count(), 2);
+        assert_eq!(counts.values().filter(|n| **n == 1).count(), 2);
+        assert_eq!(counts.values().filter(|n| **n == 3).count(), 1);
+        assert_eq!(counts.values().filter(|n| **n == 5).count(), 1);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
     #[test]
@@ -1270,6 +1333,7 @@ mod tests {
         let now = Instant::now();
         let pcm = std::array::from_fn(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX });
         let p = |seq| Packet {
+            identity: None,
             id: 1,
             seq,
             samples: pcm,
@@ -1305,6 +1369,7 @@ mod tests {
     #[test]
     fn bounded_backlog_keeps_newest() {
         let mk = |seq| Packet {
+            identity: None,
             id: 1,
             seq,
             samples: [seq as i16; FRAME],
@@ -1327,6 +1392,7 @@ mod tests {
     fn low_latency_keeps_at_most_forty_ms_queued() {
         let now = Instant::now();
         let mk = |seq| Packet {
+            identity: None,
             id: 1,
             seq,
             samples: [2000; FRAME],
@@ -1347,6 +1413,7 @@ mod tests {
     fn jitter_recovers_after_transient_stall() {
         let now = Instant::now();
         let mk = |seq, ms| Packet {
+            identity: None,
             id: 1,
             seq,
             samples: [2000; FRAME],
@@ -1366,6 +1433,7 @@ mod tests {
     #[test]
     fn jitter_rejects_replay() {
         let mk = |seq| Packet {
+            identity: None,
             id: 1,
             seq,
             samples: [2000; FRAME],
