@@ -67,7 +67,13 @@ pub fn get(key: &str) -> (Option<String>, f32) {
     )
 }
 pub fn update(key: &str, alias: Option<&str>, gain: Option<f32>) -> Result<(), String> {
-    let mut s = store().lock().map_err(|_| "Configuración no disponible")?;
+    // Serialize writers, but do not block audio-thread profile reads on filesystem I/O.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().map_err(|_| "Configuración no disponible")?;
+    let mut s = store()
+        .lock()
+        .map_err(|_| "Configuración no disponible")?
+        .clone();
     let old = s.get(key).cloned().unwrap_or_else(|| json!({}));
     let mut next = old.clone();
     if let Some(a) = alias {
@@ -87,18 +93,13 @@ pub fn update(key: &str, alias: Option<&str>, gain: Option<f32>) -> Result<(), S
         let p = path().ok_or("Configuración local no disponible")?;
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&*s).map_err(|e| e.to_string())?)
+        std::fs::write(&tmp, serde_json::to_vec(&s).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
     })();
-    if write.is_err() {
-        if old == json!({}) {
-            s.remove(key);
-        } else {
-            s.insert(key.into(), old);
-        }
-    }
-    write
+    write?;
+    *store().lock().map_err(|_| "Configuración no disponible")? = s;
+    Ok(())
 }
 #[cfg(test)]
 #[test]

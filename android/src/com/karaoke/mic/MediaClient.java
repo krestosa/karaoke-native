@@ -8,12 +8,13 @@ import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import javax.crypto.*;
 import javax.crypto.spec.*;
 
 final class MediaClient implements Runnable {
-    interface Listener { void changed(Track track); }
+    interface Listener { void changed(Track track); default void connectionChanged(boolean online){} }
     static final class Track {
         final String title,artist,album,app,status;
         final Bitmap art;
@@ -41,6 +42,8 @@ final class MediaClient implements Runnable {
     private volatile boolean stopped;
     private volatile Socket socket;
     private final Thread worker;
+    private final SecureRandom random=new SecureRandom();
+    private boolean conditional=true;
     MediaClient(String host,int port,byte[] secret,Listener listener){
         this.host=host;this.port=port;this.listener=listener;
         try{key=hmac(secret,"karaoke-media-v1".getBytes(StandardCharsets.US_ASCII));}
@@ -61,16 +64,26 @@ final class MediaClient implements Runnable {
         while(out.size()<2048){int c=in.read();if(c<0)throw new EOFException();if(c==10)return out.toString("US-ASCII").trim();out.write(c);}
         throw new IOException("Header too large");
     }
-    private byte[] fetch()throws Exception{
-        byte[] challenge=new byte[16];new SecureRandom().nextBytes(challenge);
-        String path="/media/"+hex(challenge)+"/"+hex(hmac(key,challenge));
+    private byte[] fetch(byte[] digest)throws Exception{
+        byte[] challenge=new byte[16];random.nextBytes(challenge);
+        byte[] proof=challenge;
+        String path="/media/"+hex(challenge)+"/";
+        if(conditional&&digest!=null){
+            proof=Arrays.copyOf(challenge,48);System.arraycopy(digest,0,proof,16,32);
+            path+=hex(digest)+"/";
+        }
+        path+=hex(hmac(key,proof));
         try(Socket s=new Socket()){
             socket=s;if(stopped)throw new IOException("Stopped");
             InetAddress addr=InetAddress.getByName(host);if(!addr.isSiteLocalAddress())throw new IOException("Private LAN only");
             s.connect(new InetSocketAddress(addr,port),1800);s.setSoTimeout(1800);
             s.getOutputStream().write(("GET "+path+" HTTP/1.1\r\nHost: "+host+":"+port+"\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             InputStream in=new BufferedInputStream(s.getInputStream());
-            if(!line(in).startsWith("HTTP/1.1 200 "))throw new IOException("Media unavailable");
+            String status=line(in);
+            if(status.startsWith("HTTP/1.1 403 ")&&conditional&&digest!=null){
+                conditional=false;throw new UnsupportedOperationException("Legacy media server");
+            }
+            if(!status.startsWith("HTTP/1.1 200 "))throw new IOException("Media unavailable");
             int length=-1,total=0;
             for(;;){String header=line(in);total+=header.length()+2;if(total>8192)throw new IOException("Header too large");if(header.isEmpty())break;
                 if(header.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")){if(length!=-1)throw new IOException("Duplicate length");length=Integer.parseInt(header.substring(15).trim());}}
@@ -82,15 +95,27 @@ final class MediaClient implements Runnable {
         }finally{socket=null;}
     }
     @Override public void run(){
-        byte[] last=null;int failures=0;
+        byte[] digest=null;int failures=0;Boolean online=null;
         while(!stopped){
             try{
-                byte[] bytes=fetch();failures=0;
-                if(!Arrays.equals(last,bytes)){
-                    Track t=new Track(new JSONObject(new String(bytes,StandardCharsets.UTF_8)));
-                    last=bytes;if(!stopped)listener.changed(t.title.isEmpty()?null:t);
+                byte[] bytes;
+                try{bytes=fetch(digest);}catch(UnsupportedOperationException legacy){bytes=fetch(null);}
+                if(bytes.length==0&&digest==null)throw new IOException("Unexpected empty media");
+                failures=0;
+                if(bytes.length!=0){
+                    byte[] next=MessageDigest.getInstance("SHA-256").digest(bytes);
+                    if(!Arrays.equals(digest,next)){
+                        Track t=new Track(new JSONObject(new String(bytes,StandardCharsets.UTF_8)));
+                        digest=next;if(!stopped)listener.changed(t.title.isEmpty()?null:t);
+                    }
                 }
-            }catch(Exception e){if(++failures>=2&&last!=null){last=null;if(!stopped)listener.changed(null);}}
+                if(online!=Boolean.TRUE){online=true;if(!stopped)listener.connectionChanged(true);}
+            }catch(Exception e){
+                if(++failures>=2){
+                    if(digest!=null){digest=null;if(!stopped)listener.changed(null);}
+                    if(online!=Boolean.FALSE){online=false;if(!stopped)listener.connectionChanged(false);}
+                }
+            }
             try{Thread.sleep(2000);}catch(InterruptedException e){break;}
         }
     }

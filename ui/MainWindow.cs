@@ -51,7 +51,6 @@ public sealed class MainWindow : Window
     Window? qrWindow;
     ContentDialog? dialog;
     StackPanel? mixerCards;
-    string sourceSignature="";
     readonly Dictionary<ulong,Card> cards=new();
     [DllImport("shell32.dll",CharSet=CharSet.Unicode)] static extern IntPtr ExtractIconW(IntPtr instance,string file,uint index);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
@@ -277,7 +276,7 @@ public sealed class MainWindow : Window
     }
     void OpenSettings(){
         if(settingsOpen){settingsFlyout?.Hide();return;}
-        var d=engine.Devices();
+        var d=engine.Devices(refresh:!snapshot.Pc&&!snapshot.Lan);
         var panel=new StackPanel{Width=290,Spacing=10};
         panel.Children.Add(new TextBlock{Text="Configuración",FontSize=17,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});
         var input=Picker("Micrófono",d.Inputs,d.Input,true);
@@ -312,7 +311,7 @@ public sealed class MainWindow : Window
         settingsFlyout=FlyoutFor(scroll);settingsOpen=true;settingsFlyout.Closed+=(_,_)=>settingsOpen=false;settingsFlyout.ShowAt(settingsButton);
     }
     void ToggleFullscreen(){
-        settingsFlyout?.Hide();mixerFlyout?.Hide();
+        settingsFlyout?.Hide();mixerFlyout?.Hide();qrWindow?.Close();
         if(fullscreen){
             AppWindow.SetPresenter(normalPresenter??OverlappedPresenter.Create());
             fullscreen=false;
@@ -367,7 +366,7 @@ public sealed class MainWindow : Window
         // Owned native window, never participates in the main window's layout.
         var popup=new Window{Title="Conectar app Android",SystemBackdrop=new DesktopAcrylicBackdrop()};
         var body=new Grid{Padding=new Thickness(16),RequestedTheme=root.ActualTheme};
-        body.Children.Add(panel);popup.Content=body;
+        body.Children.Add(new ScrollViewer{Content=panel,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});popup.Content=body;
         var childHwnd=WindowNative.GetWindowHandle(popup);
         SetWindowLongPtr(childHwnd,-8,hwnd);
         long flags=GetWindowLongPtr(childHwnd,-20).ToInt64();
@@ -380,13 +379,13 @@ public sealed class MainWindow : Window
         }
         var work=DisplayArea.GetFromWindowId(AppWindow.Id,DisplayAreaFallback.Primary).WorkArea;
         var size=AppWindow.Size;var pos=AppWindow.Position;
-        int w=Math.Min(work.Width,(int)Math.Ceiling(380*scale)),h=Math.Min(work.Height,(int)Math.Ceiling(425*scale));
+        int w=Math.Min(work.Width,(int)Math.Ceiling(380*scale)),h=Math.Min(work.Height,(int)Math.Ceiling(485*scale));
         int popupX=Math.Clamp(pos.X+(size.Width-w)/2,work.X,work.X+work.Width-w);
         int popupY=Math.Clamp(pos.Y+(size.Height-h)/2,work.Y,work.Y+work.Height-h);
         child.MoveAndResize(new RectInt32(popupX,popupY,w,h));
         qrWindow=popup;
         copy.Click+=(_,_)=>{var data=new DataPackage();data.SetText(q.Url);Clipboard.SetContent(data);};
-        stop.Click+=(_,_)=>{engine.LAN(false);Refresh();popup.Close();};
+        stop.Click+=async(_,_)=>{var r=engine.LAN(false);Refresh();if(r.Ok)popup.Close();else{popup.Close();await Error(r.Error);}};
         close.Click+=(_,_)=>popup.Close();
         popup.Closed+=(_,_)=>{if(qrWindow==popup)qrWindow=null;};
         popup.Activate();
@@ -397,20 +396,29 @@ public sealed class MainWindow : Window
         mixerCards=new StackPanel{Orientation=Orientation.Horizontal,Spacing=12};
         var scroll=new ScrollViewer{HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollMode=ScrollMode.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=mixerCards,MaxWidth=565};
         var panel=new StackPanel{Spacing=12};panel.Children.Add(new TextBlock{Text="Mezclador",FontSize=17,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});panel.Children.Add(scroll);
-        sourceSignature="";mixerOpen=true;RefreshMixer();
+        mixerOpen=true;RefreshMixer();
         mixerFlyout=FlyoutFor(panel);mixerFlyout.Closed+=(_,_)=>{mixerOpen=false;cards.Clear();mixerCards=null;};mixerFlyout.ShowAt(mixerButton);
     }
     void RefreshMixer(){
         if(mixerCards==null)return;
-        var sig=string.Join(",",snapshot.Sources.Select(m=>m.Id+":"+m.Key));
-        if(sig!=sourceSignature){
-            sourceSignature=sig;cards.Clear();mixerCards.Children.Clear();
-            foreach(var m in snapshot.Sources){var c=new Card(m,engine);cards.Add(m.Id,c);mixerCards.Children.Add(c.Root);}
+        // Preserve focused editors and slider gestures when another phone joins/leaves.
+        var current=snapshot.Sources.ToDictionary(m=>m.Id);
+        foreach(var id in cards.Keys.ToArray()){
+            if(!current.TryGetValue(id,out var m)||cards[id].Key!=m.Key){
+                mixerCards.Children.Remove(cards[id].Root);cards.Remove(id);
+            }
+        }
+        foreach(var m in snapshot.Sources){
+            if(!cards.ContainsKey(m.Id)){
+                var c=new Card(m,engine);cards.Add(m.Id,c);
+                if(m.Id==0)mixerCards.Children.Insert(0,c.Root);else mixerCards.Children.Add(c.Root);
+            }
         }
         foreach(var m in snapshot.Sources)if(cards.TryGetValue(m.Id,out var card))card.Update(m);
     }
     sealed class Card{
         public Border Root{get;}
+        public string Key=>mic.Key;
         readonly TextBlock state,sensitivityLabel,title,device,feedback;
         readonly ProgressBar meter;readonly Slider sensitivity;readonly Engine engine;Mic mic;
         bool updating;

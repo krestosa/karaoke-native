@@ -211,8 +211,18 @@ impl Engine {
         ];
         let mut metrics = json!({});
         if let Some(l) = &self.lan {
-            if let Ok(map) = l.sources.lock() {
-                for (id, s) in map.iter() {
+            // Do not hold the mixer registry lock while resolving profile names or serializing JSON.
+            let entries = l
+                .sources
+                .lock()
+                .map(|map| {
+                    map.iter()
+                        .map(|(id, s)| (*id, s.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            {
+                for (id, s) in entries {
                     let m = &s.metrics;
                     let device = s
                         .identity
@@ -422,10 +432,26 @@ pub unsafe extern "C" fn karaoke_exclusive_output(p: *mut Engine, on: i32) -> *m
 pub unsafe extern "C" fn karaoke_devices(p: *mut Engine, refresh: i32) -> *mut c_char {
     let e = &mut *p;
     if refresh != 0 && e.monitor.is_none() && e.lan.is_none() {
+        let selected_input = e
+            .input
+            .checked_sub(1)
+            .and_then(|i| e.inputs.get(i))
+            .map(audio::name);
+        let selected_output = e
+            .output
+            .checked_sub(1)
+            .and_then(|i| e.outputs.get(i))
+            .map(audio::name);
         e.inputs = audio::devices(true);
         e.outputs = audio::devices(false);
-        e.input = 0;
-        e.output = 0;
+        e.input = selected_input
+            .as_ref()
+            .and_then(|name| e.inputs.iter().position(|d| audio::name(d) == *name))
+            .map_or(0, |i| i + 1);
+        e.output = selected_output
+            .as_ref()
+            .and_then(|name| e.outputs.iter().position(|d| audio::name(d) == *name))
+            .map_or(0, |i| i + 1);
         e.local = e.local_identity();
         e.gain = lan::profiles::get(&e.local.key).1;
     }

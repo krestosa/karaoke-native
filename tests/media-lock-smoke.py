@@ -55,6 +55,14 @@ try:
         root=ui();return root if "Karaoke test title" in texts(root) and "Test artist" in texts(root) and "Test album" in texts(root) and "Test source" in texts(root) else None
     root=wait(visible,15)
     print("ANDROID_METADATA_FROM_PC=PASS",flush=True)
+    # Allow at least one unchanged conditional request, then change the track.
+    time.sleep(3)
+    updated=json.dumps(dict(title="Karaoke updated title",artist="Test artist",album="Test album",app="Test source",status="Paused",art="")).encode()
+    media(e,updated,len(updated))
+    def changed():
+        r=ui();return r if "Karaoke updated title" in texts(r) else None
+    root=wait(changed,12)
+    print("ANDROID_METADATA_UPDATE=PASS",flush=True)
     assert tap(root,"Activar micrófono");started=True
     def capture():
         root=ui()
