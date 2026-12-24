@@ -483,8 +483,8 @@ pub unsafe extern "C" fn karaoke_select(p: *mut Engine, i: usize, o: usize) -> *
             .and_then(|i| e.outputs.get(i))
             .map(audio::name)
             .unwrap_or_default();
-        lan::profiles::update("selection:input", Some(&input), None)?;
-        lan::profiles::update("selection:output", Some(&output), None)
+        lan::profiles::update_selection(&input, &output)
+            .map_err(|e| format!("Dispositivos aplicados, no se pudo guardar: {e}"))
     })())
 }
 /// # Safety

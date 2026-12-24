@@ -55,7 +55,8 @@ final class MicSender implements Runnable {
         byte[] hello=new byte[8];new SecureRandom().nextBytes(hello);
         Cipher c=Cipher.getInstance("AES/GCM/NoPadding");byte[] challenge=null;
         s.setSoTimeout(400);
-        for(int i=0;i<4&&!stop&&challenge==null;i++){
+        // An old authenticated endpoint expires after 2 s; allow one retry window beyond that.
+        for(int i=0;i<7&&!stop&&challenge==null;i++){
             send(s,message("KMH2",hello,new byte[0]));
             try{byte[] b=receive(s);if(b.length==20&&has(b,"KMC2")&&Arrays.equals(hello,Arrays.copyOfRange(b,4,12)))challenge=Arrays.copyOfRange(b,12,20);}
             catch(SocketTimeoutException ignored){}
@@ -72,7 +73,7 @@ final class MicSender implements Runnable {
         for(int i=0;i<4&&!stop;i++){
             send(s,auth);
             try{byte[] b=receive(s);if(b.length==28&&has(b,"KMO2")&&Arrays.equals(challenge,Arrays.copyOfRange(b,4,12))&&crypt(c,Cipher.DECRYPT_MODE,challenge,-2,Arrays.copyOfRange(b,12,28)).length==0)return challenge;}
-            catch(SocketTimeoutException ignored){}
+            catch(SocketTimeoutException|javax.crypto.AEADBadTagException ignored){}
         }
         throw new IllegalStateException("Emparejamiento no confirmado");
     }

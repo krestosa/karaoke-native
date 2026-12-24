@@ -142,6 +142,7 @@ impl Source {
 struct Peer {
     id: u64,
     last: Instant,
+    last_activity: Instant,
     next: u32,
     started: bool,
     packets: VecDeque<(u32, [i16; FRAME])>,
@@ -162,6 +163,7 @@ impl Peer {
         Self {
             id: p.id,
             last: p.arrived,
+            last_activity: p.arrived,
             next: p.seq,
             started: false,
             packets: VecDeque::with_capacity(MAX_BACKLOG + 1),
@@ -186,6 +188,8 @@ impl Peer {
         }
     }
     fn accept(&mut self, p: Packet) -> bool {
+        // The transport already authenticated this packet. Even late audio proves liveness.
+        self.last_activity = self.last_activity.max(p.arrived);
         if p.seq < self.next
             || self
                 .packets
@@ -356,6 +360,16 @@ fn network(
             out = next;
         }
         let low = m.low_latency.load(Relaxed) != 0;
+        let now = Instant::now();
+        peers.retain(|p| {
+            let keep = now.saturating_duration_since(p.last_activity) < Duration::from_secs(2);
+            if !keep {
+                if let Ok(mut map) = sources.lock() {
+                    map.remove(&p.id);
+                }
+            }
+            keep
+        });
         for _ in 0..256 {
             let p = match rx.try_recv() {
                 Ok(p) => p,
@@ -389,16 +403,6 @@ fn network(
                 m.late.fetch_add(1, Relaxed);
             }
         }
-        let now = Instant::now();
-        peers.retain(|p| {
-            let keep = now.saturating_duration_since(p.last) < Duration::from_secs(2);
-            if !keep {
-                if let Ok(mut map) = sources.lock() {
-                    map.remove(&p.id);
-                }
-            }
-            keep
-        });
         count.store(peers.len(), Relaxed);
         // Drive production from the WASAPI consumption clock, not an independent
         // wall timer. Keep one callback plus half a block ready; never free-run.
@@ -574,11 +578,13 @@ fn native_udp(socket: UdpSocket, state: Shared) {
             if !peers.contains_key(&addr) && peers.len() >= 16 {
                 continue;
             }
-            if peers
-                .get(&addr)
-                .is_some_and(|p| p.slot.is_some() || p.hello != hello)
-            {
+            if peers.get(&addr).is_some_and(|p| p.slot.is_some()) {
                 continue;
+            }
+            // A client may restart a pending handshake on the same UDP endpoint.
+            // Never let an unauthenticated hello evict an active session.
+            if peers.get(&addr).is_some_and(|p| p.hello != hello) {
+                peers.remove(&addr);
             }
             let p = peers.entry(addr).or_insert_with(|| {
                 let mut challenge = [0; 8];
@@ -629,8 +635,9 @@ fn native_udp(socket: UdpSocket, state: Shared) {
                 p.slot = Some(guard);
                 p.identity = identity;
                 p.id = state.ids.fetch_add(1, Relaxed);
+                p.seen = now;
             }
-            p.seen = now;
+            // Retransmit the acknowledgement, but an authentication replay is not audio.
             let mut reply = b"KMO2".to_vec();
             reply.extend(p.challenge);
             reply.extend(encrypt(&c, &p.challenge, u32::MAX - 1, &[]));
@@ -659,7 +666,6 @@ fn native_udp(socket: UdpSocket, state: Shared) {
         }
         p.wire_blocks = Some(blocks);
         p.last = Some(seq);
-        p.seen = now;
         if now.saturating_duration_since(p.budget) >= Duration::from_secs(1) {
             p.budget = now;
             p.samples = 0;
@@ -668,6 +674,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
         if p.samples > 76800 {
             continue;
         }
+        p.seen = now;
         for (index, chunk) in pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
             if state
                 .tx
@@ -1343,6 +1350,45 @@ mod tests {
         assert_eq!(counts.values().filter(|n| **n == 3).count(), 1);
         assert_eq!(counts.values().filter(|n| **n == 5).count(), 1);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        // Retransmitted authentication is allowed during handshake, not a lease renewal.
+        let (client, ch) = &clients[0];
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(2350) {
+            let _ = auth(client, ch, true);
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert_eq!(active.load(Relaxed), 0, "auth replay extended an idle slot");
+        // Restart on a reused endpoint; supersede an unauthenticated pending hello.
+        let mut req = b"KMH2".to_vec();
+        req.extend([77; 8]);
+        client.send(&req).unwrap();
+        let mut response = [0; 128];
+        assert_eq!(client.recv(&mut response).unwrap(), 20);
+        let old_ch: [u8; 8] = response[12..20].try_into().unwrap();
+        req[4..].copy_from_slice(&[78; 8]);
+        client.send(&req).unwrap();
+        assert_eq!(client.recv(&mut response).unwrap(), 20);
+        let new_ch: [u8; 8] = response[12..20].try_into().unwrap();
+        assert_ne!(old_ch, new_ch);
+        assert!(!auth(client, &old_ch, true));
+        assert!(auth(client, &new_ch, true));
+    }
+    #[test]
+    fn late_authenticated_packet_keeps_peer_alive_without_rewinding() {
+        let now = Instant::now();
+        let packet = |seq, arrived| Packet {
+            identity: None,
+            id: 1,
+            seq,
+            samples: [0; FRAME],
+            arrived,
+        };
+        let mut peer = Peer::new(&packet(100, now));
+        let later = now + Duration::from_secs(3);
+        assert!(!peer.accept(packet(99, later)));
+        assert_eq!(peer.last_activity, later);
+        assert_eq!(peer.last, now);
+        assert_eq!(peer.next, 100);
     }
     #[test]
     fn pcm_direct_preserves_samples_and_fades_after_loss() {

@@ -19,7 +19,8 @@ public final class MainActivity extends Activity {
     private PlayingCard playing;
     private MediaClient idleMedia;
     private int mediaGeneration;
-    private boolean visible,pendingStart;
+    private boolean visible,pendingStart,holdStatus;
+    private final Runnable captureObserver=this::syncCapture;
     private TextView state,server,metrics,action;
     private ImageButton mic,metricButton;
     private MicSender sender;
@@ -86,14 +87,14 @@ public final class MainActivity extends Activity {
         metricButton.setOnClickListener(v->setMetrics(!showMetrics));
         setContentView(scroll);setMetrics(showMetrics);
         Object retained=getLastNonConfigurationInstance();
-        if(retained instanceof Pairing){Pairing p=(Pairing)retained;host=p.host;port=p.port;secret=p.secret;server.setText(host+":"+port+" · UDP");state.setText("Listo para conectar");}
+        if(retained instanceof Pairing){Pairing p=(Pairing)retained;host=p.host;port=p.port;secret=p.secret;pendingStart=p.pending;holdStatus=p.hold;server.setText(host+":"+port+" · UDP");state.setText(p.status);updateButton(pendingStart);}
         handle(getIntent());
     }
     private static final class Pairing {
-        final String host;final int port;final byte[] secret;
-        Pairing(String host,int port,byte[] secret){this.host=host;this.port=port;this.secret=secret;}
+        final String host,status;final int port;final byte[] secret;final boolean pending,hold;
+        Pairing(String host,int port,byte[] secret,boolean pending,boolean hold,String status){this.host=host;this.port=port;this.secret=secret;this.pending=pending;this.hold=hold;this.status=status;}
     }
-    @Override public Object onRetainNonConfigurationInstance(){return secret==null?null:new Pairing(host,port,secret);}
+    @Override public Object onRetainNonConfigurationInstance(){return secret==null?null:new Pairing(host,port,secret,pendingStart,holdStatus,state.getText().toString());}
     private void addIcon(LinearLayout bar,ImageButton button,int size){
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(ui.dp(size),ui.dp(size));lp.leftMargin=ui.dp(2);lp.rightMargin=ui.dp(2);bar.addView(button,lp);
     }
@@ -136,14 +137,14 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);handle(intent);}
-    private void handle(Intent intent){if(intent!=null&&intent.getData()!=null)apply(intent.getData());}
+    private void handle(Intent intent){if(intent!=null&&intent.getData()!=null){Uri data=intent.getData();intent.setData(null);apply(data);}}
     private boolean apply(Uri uri){
         if(sender!=null||pendingStart||CaptureService.current!=null){state.setText("Detén el micrófono antes de emparejar.");return false;}
         try{
             PairingLink link=PairingLink.parse(uri.toString());
             String h=link.host;int prt=link.port;byte[] key=link.secret;
-            stopIdleMedia();playing.update(null);host=h;port=prt;secret=key;server.setText(h+":"+port+" · UDP");state.setText("Comprobando conexión…");getIntent().setData(null);startIdleMedia();return true;
-        }catch(Exception e){state.setText("Enlace inválido");return false;}
+            stopIdleMedia();playing.update(null);host=h;port=prt;secret=key;holdStatus=false;server.setText(h+":"+port+" · UDP");state.setText("Comprobando conexión…");startIdleMedia();return true;
+        }catch(Exception e){holdStatus=true;state.setText("Enlace inválido");return false;}
     }
     @Override protected void onActivityResult(int code,int result,Intent data){super.onActivityResult(code,result,data);if(code==2&&result==RESULT_OK&&data!=null&&data.getData()!=null)apply(data.getData());}
     private void toggle(){
@@ -159,41 +160,41 @@ public final class MainActivity extends Activity {
         }
         start();
     }
-    @Override public void onRequestPermissionsResult(int code,String[] p,int[] result){super.onRequestPermissionsResult(code,p,result);if(code==1){if(result.length>0&&result[0]==PackageManager.PERMISSION_GRANTED)requestNotificationThenStart();else state.setText("Permite el acceso al micrófono para transmitir.");}else if(code==4)start();}
+    @Override public void onRequestPermissionsResult(int code,String[] p,int[] result){super.onRequestPermissionsResult(code,p,result);if(code==1){if(result.length>0&&result[0]==PackageManager.PERMISSION_GRANTED)requestNotificationThenStart();else {holdStatus=true;state.setText("Permite el acceso al micrófono para transmitir.");}}else if(code==4)start();}
     private void updateButton(boolean active){
         String label=active?"Detener micrófono":"Activar micrófono";
         mic.setContentDescription(label);mic.setTooltipText(label);action.setText(label);ui.style(mic,"mic",active,true);
     }
     private void start(){
-        if(sender!=null||pendingStart||secret==null)return;
-        pendingStart=true;CaptureService.lastEnd=null;
+        if(sender!=null||pendingStart||secret==null||CaptureService.current!=null)return;
+        pendingStart=true;holdStatus=false;CaptureService.lastEnd=null;
         updateButton(true);state.setText("Conectando…");metrics.setText("Negociando captura");
         stopIdleMedia();
         try{
             Intent intent=new Intent(this,CaptureService.class).putExtra("host",host).putExtra("port",port).putExtra("key",secret.clone());
             startForegroundService(intent);
         }catch(RuntimeException e){
-            pendingStart=false;updateButton(false);state.setText("No se pudo iniciar el servicio");startIdleMedia();
+            pendingStart=false;holdStatus=true;updateButton(false);state.setText("No se pudo iniciar el servicio");startIdleMedia();
         }
     }
     private void stop(){
         CaptureService current=CaptureService.current;
         if(current!=null){current.end(null);return;}
         if(pendingStart)stopService(new Intent(this,CaptureService.class));
-        pendingStart=false;sender=null;connected=false;wave.bind(null);updateButton(false);metrics.setText("Sin captura activa");state.setText("Micrófono detenido");
+        pendingStart=false;holdStatus=true;sender=null;connected=false;wave.bind(null);updateButton(false);metrics.setText("Sin captura activa");state.setText("Micrófono detenido");
         startIdleMedia();
     }
     private void syncCapture(){
         CaptureService current=CaptureService.current;
         if(current==null){
             if(sender!=null||(pendingStart&&CaptureService.lastEnd!=null)){
-                sender=null;pendingStart=false;connected=false;wave.bind(null);updateButton(false);
+                sender=null;pendingStart=false;holdStatus=true;connected=false;wave.bind(null);playing.update(null);updateButton(false);
                 metrics.setText("Sin captura activa");
                 state.setText(CaptureService.lastEnd==null?"Micrófono detenido":CaptureService.lastEnd);
             }
             startIdleMedia();return;
         }
-        pendingStart=false;if(idleMedia!=null)stopIdleMedia();
+        pendingStart=false;holdStatus=false;if(idleMedia!=null)stopIdleMedia();
         if(sender!=current.sender){
             sender=current.sender;host=current.host;port=current.port;secret=current.secret.clone();
             wave.bind(sender);updateButton(true);server.setText(host+":"+port+" · UDP");
@@ -215,13 +216,13 @@ public final class MainActivity extends Activity {
         idleMedia=new MediaClient(host,port,secret,new MediaClient.Listener(){
             private boolean valid(){return id==mediaGeneration&&visible&&CaptureService.current==null&&!pendingStart;}
             public void changed(MediaClient.Track t){runOnUiThread(()->{if(valid())playing.update(t);});}
-            public void connectionChanged(boolean online){runOnUiThread(()->{if(valid())state.setText(online?"Listo para conectar":"PC no disponible. Comprueba Wi-Fi o escanea otro QR.");});}
+            public void connectionChanged(boolean online){runOnUiThread(()->{if(valid()){server.setText(host+":"+port+(online?" · UDP · PC disponible":" · PC no disponible"));if(!holdStatus)state.setText(online?"Listo para conectar":"PC no disponible. Comprueba Wi-Fi o escanea otro QR.");}});}
         });
     }
     @Override protected void onStart(){
-        super.onStart();visible=true;CaptureService.observer=this::syncCapture;syncCapture();
+        super.onStart();visible=true;CaptureService.observer=captureObserver;syncCapture();
     }
     @Override protected void onStop(){
-        visible=false;CaptureService.observer=null;stopIdleMedia();super.onStop();
+        visible=false;if(CaptureService.observer==captureObserver)CaptureService.observer=null;stopIdleMedia();super.onStop();
     }
 }

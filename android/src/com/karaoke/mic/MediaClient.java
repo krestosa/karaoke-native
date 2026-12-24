@@ -101,7 +101,6 @@ final class MediaClient implements Runnable {
                 byte[] bytes;
                 try{bytes=fetch(digest);}catch(UnsupportedOperationException legacy){bytes=fetch(null);}
                 if(bytes.length==0&&digest==null)throw new IOException("Unexpected empty media");
-                failures=0;
                 if(bytes.length!=0){
                     byte[] next=MessageDigest.getInstance("SHA-256").digest(bytes);
                     if(!Arrays.equals(digest,next)){
@@ -109,6 +108,7 @@ final class MediaClient implements Runnable {
                         digest=next;if(!stopped)listener.changed(t.title.isEmpty()?null:t);
                     }
                 }
+                failures=0;
                 if(online!=Boolean.TRUE){online=true;if(!stopped)listener.connectionChanged(true);}
             }catch(Exception e){
                 if(++failures>=2){
