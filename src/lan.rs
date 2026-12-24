@@ -1,6 +1,6 @@
 use crate::{
     audio::{Metrics, RemoteOutput},
-    dsp::{Resampler, FRAME},
+    dsp::Resampler,
 };
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use rand::{rngs::OsRng, RngCore};
@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
+const FRAME: usize = 240;
+pub const FRAME_MS: u32 = 5;
 const MAX_PEERS: usize = 4;
 const PORT: u16 = 43822;
 const ORIGIN: &str = "https://krestosa.github.io";
@@ -133,7 +135,7 @@ impl Peer {
             last_sample: 0.0,
             discontinuity: true,
             evicted: 0,
-            target: 4,
+            target: 6,
             gap_ms: 0,
             recent_gap: 0,
             adjust_at: p.arrived,
@@ -145,12 +147,16 @@ impl Peer {
     fn set_low_latency(&mut self, low: bool) {
         if self.low_latency != low {
             self.low_latency = low;
-            self.target = if low { 2 } else { 4 };
+            self.target = if low { 2 } else { 6 };
             self.excess_ticks = 0;
         }
     }
     fn accept(&mut self, p: Packet) -> bool {
-        if p.rate != self.rate || p.seq < self.next || self.packets.contains_key(&p.seq) {
+        if p.rate != self.rate
+            || p.samples.len() != FRAME
+            || p.seq < self.next
+            || self.packets.contains_key(&p.seq)
+        {
             return false;
         }
         // Preserve short arrival bursts, but never accumulate an unbounded queue.
@@ -164,17 +170,19 @@ impl Peer {
         self.recent_gap = self.recent_gap.max(gap);
         // A one-off Wi-Fi stall must not permanently increase the playout delay.
         if p.arrived.saturating_duration_since(self.adjust_at) >= Duration::from_secs(2) {
-            let desired = ((self.recent_gap as usize + 9) / 10 + 1).clamp(3, 12);
+            let desired = ((self.recent_gap as usize).div_ceil(FRAME_MS as usize) + 1).clamp(2, 24);
             if desired < self.target {
-                self.target -= 1;
+                self.target = desired.max(self.target.div_ceil(2));
             } else {
                 self.target = desired;
             }
             self.recent_gap = gap;
             self.adjust_at = p.arrived;
         }
-        if gap > 20 {
-            self.target = self.target.max(((gap as usize + 9) / 10 + 1).clamp(3, 12));
+        if gap > 2 * FRAME_MS {
+            self.target = self
+                .target
+                .max(((gap as usize).div_ceil(FRAME_MS as usize) + 1).clamp(2, 24));
         }
         if p.seq.saturating_sub(self.next) > 100 {
             self.evicted += self.packets.len() as u64;
@@ -185,12 +193,12 @@ impl Peer {
         }
         self.packets.insert(p.seq, p.samples);
         if self.low_latency {
-            self.target = self.target.clamp(2, 3);
+            self.target = self.target.clamp(2, 4);
         }
         let cap = if self.low_latency {
-            4
+            6
         } else {
-            (self.target + 4).clamp(7, 16)
+            (self.target + 4).clamp(7, 28)
         };
         while self.packets.len() > cap {
             self.packets.pop_first();
@@ -206,7 +214,7 @@ impl Peer {
     }
     fn tick(&mut self, raw: &mut [f32; FRAME], filtered: &mut [f32; FRAME]) -> Option<bool> {
         if self.low_latency {
-            while self.packets.len() > 3 {
+            while self.packets.len() > 5 {
                 self.packets.pop_first();
                 self.evicted += 1;
                 self.discontinuity = true;
@@ -249,7 +257,7 @@ impl Peer {
             self.misses += 1;
             if self.misses >= 1 {
                 self.started = false;
-                self.target = (self.target + 1).min(if self.low_latency { 3 } else { 12 });
+                self.target = (self.target + 1).min(if self.low_latency { 4 } else { 24 });
                 self.misses = 0;
             }
         } else {
@@ -260,7 +268,7 @@ impl Peer {
         let missing = packet.is_none();
         let crossfade = self.discontinuity;
         self.discontinuity = missing;
-        for n in 0..self.rate as usize / 100 {
+        for n in 0..FRAME {
             let s = packet
                 .as_ref()
                 .map(|v| {
@@ -308,7 +316,13 @@ fn network(
                 Ok(p) => p,
                 Err(_) => break,
             };
-            if p.arrived.elapsed() > Duration::from_millis(100) {
+            if p.arrived.elapsed()
+                > Duration::from_millis(if m.low_latency.load(Relaxed) != 0 {
+                    30
+                } else {
+                    100
+                })
+            {
                 m.late.fetch_add(1, Relaxed);
                 continue;
             }
@@ -350,7 +364,11 @@ fn network(
         // Drive production from the WASAPI consumption clock, not an independent
         // wall timer. Keep one callback plus half a block ready; never free-run.
         let quantum = m.output_quantum.load(Relaxed) as usize;
-        let desired = (quantum + FRAME / 2).max(FRAME * 3 / 2).min(FRAME * 5);
+        let desired = if m.low_latency.load(Relaxed) != 0 {
+            (quantum.max(FRAME * 2) + 48).min(FRAME * 8)
+        } else {
+            (quantum + FRAME).max(FRAME * 3).min(FRAME * 10)
+        };
         if out.len() < desired {
             let mut raw = [0.0; FRAME];
             let mut filtered = [0.0; FRAME];
@@ -411,7 +429,7 @@ fn network(
             m.dropped.fetch_add(dropped, Relaxed);
             m.frames.fetch_add(FRAME as u64, Relaxed);
             m.processed.fetch_add(FRAME as u64, Relaxed);
-            if n >= 2 * FRAME {
+            if n >= 4 * FRAME {
                 let rms = (rms_filtered / n as f32).sqrt();
                 m.raw_rms
                     .store((rms_raw / n as f32).sqrt().to_bits(), Relaxed);
@@ -480,9 +498,10 @@ fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
     let mut ack = Instant::now();
     let mut budget = Instant::now();
     let mut frames = 0;
+    let mut wire_size = None;
     while !state.stop.load(Relaxed) {
         match ws.read() {
-            Ok(Message::Binary(bytes)) if bytes.len() == 980 => {
+            Ok(Message::Binary(bytes)) if bytes.len() == 980 || bytes.len() == 500 => {
                 let seq = u32::from_be_bytes(bytes[..4].try_into().unwrap());
                 if seq == u32::MAX || last.is_some_and(|n| seq <= n) {
                     continue;
@@ -490,40 +509,53 @@ fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
                 let Some(pcm) = open(&c, &challenge, seq, &bytes[4..]) else {
                     break;
                 };
-                if pcm.len() != 960 {
+                if !matches!(pcm.len(), 480 | 960) || wire_size.is_some_and(|n| n != pcm.len()) {
                     break;
                 }
+                wire_size = Some(pcm.len());
                 last = Some(seq);
                 if budget.elapsed() >= Duration::from_secs(1) {
                     budget = Instant::now();
                     frames = 0;
                 }
-                frames += 1;
-                if frames > 160 {
+                frames += pcm.len() / 2;
+                if frames > 76800 {
                     break;
                 }
-                let samples = pcm
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                    .collect();
-                if state
-                    .tx
-                    .try_send(Packet {
-                        id,
-                        seq,
-                        rate: 48000,
-                        samples,
-                        arrived: Instant::now(),
-                    })
-                    .is_err()
-                {
-                    state.metrics.late.fetch_add(1, Relaxed);
+                // Old clients send 10 ms. Normalize both formats to 5 ms
+                // independently of the authenticated on-wire sequence.
+                let blocks = pcm.len() / (FRAME * 2);
+                let Some(base) = seq.checked_mul(blocks as u32) else {
+                    break;
+                };
+                if base.checked_add(blocks as u32 - 1).is_none() {
+                    break;
+                }
+                let arrived = Instant::now();
+                for (index, chunk) in pcm.chunks_exact(FRAME * 2).enumerate() {
+                    let samples = chunk
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                        .collect();
+                    if state
+                        .tx
+                        .try_send(Packet {
+                            id,
+                            seq: base + index as u32,
+                            rate: 48000,
+                            samples,
+                            arrived,
+                        })
+                        .is_err()
+                    {
+                        state.metrics.late.fetch_add(1, Relaxed);
+                    }
                 }
                 if ack.elapsed() > Duration::from_millis(100) {
                     let m = &state.metrics;
                     let report = format!(
                         "ack:{seq}:{}:{}:{}:{}:{}",
-                        m.jitter_frames.load(Relaxed) * 10,
+                        m.jitter_frames.load(Relaxed) * FRAME_MS,
                         m.output_queue.load(Relaxed) * 1000 / 48000,
                         m.missing.load(Relaxed),
                         m.received.load(Relaxed),
@@ -603,7 +635,10 @@ impl Lan {
         let (visual, history) = HeapRb::new(512).split();
         let mut key = [0; 32];
         OsRng.fill_bytes(&mut key);
-        let url = format!("{PAGE}#host={ip}:{port}&key={}", hex::encode(key));
+        let url = format!(
+            "{PAGE}?v=019#host={ip}:{port}&frame=240&key={}",
+            hex::encode(key)
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let peers = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::sync_channel(64);
@@ -704,18 +739,18 @@ mod tests {
         let mut p = Peer::new(&mk(0));
         for seq in 0..100 {
             assert!(p.accept(mk(seq)));
-            assert!(p.packets.len() <= 16);
+            assert!(p.packets.len() <= 28);
         }
         assert_eq!(p.packets.last_key_value().unwrap().0, &99);
-        assert!(p.packets.first_key_value().unwrap().0 >= &84);
-        assert!(p.evicted >= 84);
+        assert!(p.packets.first_key_value().unwrap().0 >= &72);
+        assert!(p.evicted >= 72);
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
         assert_eq!(p.tick(&mut a, &mut b), Some(true));
-        assert!(p.next >= 85);
+        assert!(p.next >= 73);
         assert!(!p.accept(mk(1)));
     }
     #[test]
-    fn low_latency_keeps_at_most_four_queued_blocks() {
+    fn low_latency_keeps_at_most_six_queued_blocks() {
         let now = Instant::now();
         let mk = |seq| Packet {
             id: 1,
@@ -728,12 +763,12 @@ mod tests {
         p.set_low_latency(true);
         for i in 0..100 {
             assert!(p.accept(mk(i)));
-            assert!(p.packets.len() <= 4);
-            assert!(p.target <= 3);
+            assert!(p.packets.len() <= 6);
+            assert!(p.target <= 4);
         }
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
         assert_eq!(p.tick(&mut a, &mut b), Some(true));
-        assert!(p.packets.len() <= 2);
+        assert!(p.packets.len() <= 4);
     }
     #[test]
     fn jitter_recovers_after_transient_stall() {
@@ -751,7 +786,7 @@ mod tests {
         assert!(p.target >= 10);
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
         for i in 2..1700u32 {
-            p.accept(mk(i, 100 + i as u64 * 10));
+            p.accept(mk(i, 100 + i as u64 * 5));
             p.tick(&mut a, &mut b);
         }
         assert!(p.target <= 5, "target={}", p.target);
@@ -762,7 +797,7 @@ mod tests {
             id: 1,
             seq,
             rate: 48000,
-            samples: vec![2000; 480],
+            samples: vec![2000; FRAME],
             arrived: Instant::now(),
         };
         let mut p = Peer::new(&mk(0));
@@ -777,12 +812,14 @@ mod tests {
     }
 }
 pub fn loopback_test() -> Result<(), String> {
+    let fast = std::env::args().any(|a| a == "--lan-test-fast");
     let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0.)?;
+    lan.output.metrics.low_latency.store(fast as u32, Relaxed);
     let (_, fragment) = lan.url.split_once('#').ok_or("URL")?;
     let (host, key) = fragment
         .strip_prefix("host=")
         .ok_or("URL")?
-        .split_once("&key=")
+        .split_once("&frame=240&key=")
         .ok_or("URL")?;
     let key: [u8; 32] = hex::decode(key)
         .map_err(|e| e.to_string())?
@@ -823,16 +860,37 @@ pub fn loopback_test() -> Result<(), String> {
         if r != Message::text("ok") {
             return Err("valid auth rejected".into());
         }
+        if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = ws.get_ref() {
+            tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+        }
         sockets.push((ws, challenge));
     }
-    for seq in 0u32..60 {
-        for (ws, n) in &mut sockets {
-            let mut msg = seq.to_be_bytes().to_vec();
-            msg.extend(encrypt(&c, n, seq, &[5; 960]));
-            ws.send(Message::binary(msg)).map_err(|e| e.to_string())?;
+    let send = |sockets: &mut Vec<(
+        WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+        [u8; 8],
+    )>,
+                start: u32,
+                end: u32|
+     -> Result<(), String> {
+        let begin = Instant::now();
+        for seq in start..end {
+            for (index, (ws, n)) in sockets.iter_mut().enumerate() {
+                let legacy = index % 2 == 0;
+                if legacy && seq % 2 != 0 {
+                    continue;
+                }
+                let wire_seq = if legacy { seq / 2 } else { seq };
+                let mut msg = wire_seq.to_be_bytes().to_vec();
+                let pcm = if legacy { vec![5; 960] } else { vec![5; 480] };
+                msg.extend(encrypt(&c, n, wire_seq, &pcm));
+                ws.send(Message::binary(msg)).map_err(|e| e.to_string())?;
+            }
+            let deadline = begin + Duration::from_millis((seq - start + 1) as u64 * 5);
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
-        thread::sleep(Duration::from_millis(10));
-    }
+        Ok(())
+    };
+    send(&mut sockets, 0, 120)?;
     let mut max = 0.0f32;
     while let Some(v) = lan.history.pop() {
         max = max.max(v);
@@ -855,14 +913,7 @@ pub fn loopback_test() -> Result<(), String> {
             source.customized.store(true, Relaxed);
         }
     }
-    for seq in 60u32..100 {
-        for (ws, n) in &mut sockets {
-            let mut msg = seq.to_be_bytes().to_vec();
-            msg.extend(encrypt(&c, n, seq, &[5; 960]));
-            ws.send(Message::binary(msg)).map_err(|e| e.to_string())?;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    send(&mut sockets, 120, 240)?;
     {
         let map = lan.sources.lock().unwrap();
         for (index, source) in map.values().enumerate() {
@@ -877,7 +928,9 @@ pub fn loopback_test() -> Result<(), String> {
             }
         }
     }
-    println!("Independent source controls: verified for four sources");
+    println!("Independent source controls: verified for four sources (5 and 10 ms wire modes), fast={fast}");
+    let m = &lan.output.metrics;
+    println!("RECEIVED={} PLAYED={} MISSING={} LATE={} JITTER_MS={} OUTPUT_MS={} UNDERRUNS={} DROPPED={}",m.received.load(Relaxed),m.played.load(Relaxed),m.missing.load(Relaxed),m.late.load(Relaxed),m.jitter_frames.load(Relaxed)*FRAME_MS,m.output_queue.load(Relaxed)*1000/48000,m.underruns.load(Relaxed),m.dropped.load(Relaxed));
     let host = host.to_owned();
     drop(lan);
     if TcpStream::connect(host).is_ok() {
@@ -903,7 +956,7 @@ pub fn browser_test_server(low_latency: bool) -> Result<(), String> {
         lan.output.metrics.processed.load(Relaxed),
         f32::from_bits(lan.output.metrics.filtered_rms.load(Relaxed)),
         lan.output.metrics.errors.load(Relaxed),
-        lan.output.metrics.received.load(Relaxed),lan.output.metrics.missing.load(Relaxed),lan.output.metrics.late.load(Relaxed),lan.output.metrics.underruns.load(Relaxed),lan.output.metrics.dropped.load(Relaxed),lan.output.metrics.jitter_frames.load(Relaxed)*10,lan.output.metrics.output_queue.load(Relaxed)*1000/48000,lan.output.metrics.played.load(Relaxed),lan.output.metrics.arrival_gap_ms.load(Relaxed)
+        lan.output.metrics.received.load(Relaxed),lan.output.metrics.missing.load(Relaxed),lan.output.metrics.late.load(Relaxed),lan.output.metrics.underruns.load(Relaxed),lan.output.metrics.dropped.load(Relaxed),lan.output.metrics.jitter_frames.load(Relaxed)*FRAME_MS,lan.output.metrics.output_queue.load(Relaxed)*1000/48000,lan.output.metrics.played.load(Relaxed),lan.output.metrics.arrival_gap_ms.load(Relaxed)
     );
     Ok(())
 }

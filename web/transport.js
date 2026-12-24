@@ -46,17 +46,17 @@ onmessage=async({data})=>{
       previousSeq=seq;
       chain=chain.then(async()=>{
         if(closed||socket.readyState!==WebSocket.OPEN)return;
-        if(performance.now()-queued>50){queueDrops++;return;}
-        if(socket.bufferedAmount>5880||seq>=0xffffffff){socketDrops++;return;}
+        if(performance.now()-queued>15){queueDrops++;return;}
+        if(socket.bufferedAmount>3*(pcm.byteLength+20)||seq>=0x7fffffff){socketDrops++;return;}
         // WebAudio passes signed PCM on a dedicated port. Windows and Android are little-endian.
-        const bytes=new ArrayBuffer(960),v=new DataView(bytes);
-        for(let i=0;i<480;i++)v.setInt16(i*2,pcm[i],true);
+        const bytes=new ArrayBuffer(pcm.byteLength),v=new DataView(bytes);
+        for(let i=0;i<pcm.length;i++)v.setInt16(i*2,pcm[i],true);
         const begin=performance.now();
         const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce(challenge,seq)},key,bytes);
         cryptoMax=Math.max(cryptoMax,performance.now()-begin);
         if(closed||socket.readyState!==WebSocket.OPEN)return;
-        if(performance.now()-queued>60){queueDrops++;return;}
-        if(socket.bufferedAmount>5880){socketDrops++;return;}
+        if(performance.now()-queued>20){queueDrops++;return;}
+        if(socket.bufferedAmount>3*(pcm.byteLength+20)){socketDrops++;return;}
         const buf=new Uint8Array(4+encrypted.byteLength);new DataView(buf.buffer).setUint32(0,seq);buf.set(new Uint8Array(encrypted),4);
         sent.set(seq,performance.now());while(sent.size>100)sent.delete(sent.keys().next().value);
         socket.send(buf);sentCount++;

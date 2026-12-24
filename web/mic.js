@@ -32,18 +32,18 @@ async function start(){
   const id=++gen;active=true;button.textContent='Cancelar';button.dataset.active='true';status.textContent='Conectando…';
   try{
     // No local speaker playback: avoid scheduling capture on the physical output sink.
-    try{ctx=new AudioContext({sampleRate:48000,latencyHint:0.005,sinkId:{type:'none'}});}
+    try{ctx=new AudioContext({sampleRate:48000,latencyHint:0.001,sinkId:{type:'none'}});}
     catch{ctx=new AudioContext({sampleRate:48000,latencyHint:'interactive'});}
     await ctx.resume();if(id!==gen)return;
-    const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.001},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     if(id!==gen){input.getTracks().forEach(t=>t.stop());return;}stream=input;
     await authorize();if(id!==gen)return;
-    await ctx.audioWorklet.addModule('./worklet.js?v=090');if(id!==gen)return;
-    source=ctx.createMediaStreamSource(stream);node=new AudioWorkletNode(ctx,'karaoke-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});
+    await ctx.audioWorklet.addModule('./worklet.js?v=019');if(id!==gen)return;
+    source=ctx.createMediaStreamSource(stream);node=new AudioWorkletNode(ctx,'karaoke-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1],processorOptions:{frame:params.get('frame')==='240'?240:480}});
     muted=ctx.createGain();muted.gain.value=0;
     const channel=new MessageChannel();
     node.port.postMessage({type:'transport',port:channel.port1},[channel.port1]);
-    worker=new Worker('./transport.js?v=090');
+    worker=new Worker('./transport.js?v=019');
     const current=worker;
     current.onerror=()=>{if(id===gen)reset('No se pudo iniciar el transporte de audio.');};
     current.onmessage=({data})=>{

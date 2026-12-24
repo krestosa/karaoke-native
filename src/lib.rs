@@ -28,7 +28,7 @@ impl Engine {
             input: 0,
             output: 0,
             gain: 0.2,
-            fast: false,
+            fast: true,
         }
     }
     fn start_pc(&mut self) -> Result<(), String> {
@@ -100,7 +100,7 @@ impl Engine {
                 }
             }
             let m = &l.output.metrics;
-            metrics = json!({"jitter":m.jitter_frames.load(Relaxed)*10,"output":m.output_queue.load(Relaxed)*1000/48000,"missing":m.missing.load(Relaxed)+m.late.load(Relaxed),"underruns":m.underruns.load(Relaxed)});
+            metrics = json!({"jitter":m.jitter_frames.load(Relaxed)*lan::FRAME_MS,"output":m.output_queue.load(Relaxed)*1000/48000,"missing":m.missing.load(Relaxed)+m.late.load(Relaxed),"underruns":m.underruns.load(Relaxed)});
         }
         if let Some(m) = &self.monitor {
             metrics["pc_native"] = json!(m.metrics.native_backend.load(Relaxed));

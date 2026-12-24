@@ -16,7 +16,7 @@ const sampleCount=48000*4,pcm=Buffer.alloc(44+sampleCount*2);
 pcm.write('RIFF',0);pcm.writeUInt32LE(pcm.length-8,4);pcm.write('WAVEfmt ',8);pcm.writeUInt32LE(16,16);pcm.writeUInt16LE(1,20);pcm.writeUInt16LE(1,22);pcm.writeUInt32LE(48000,24);pcm.writeUInt32LE(96000,28);pcm.writeUInt16LE(2,32);pcm.writeUInt16LE(16,34);pcm.write('data',36);pcm.writeUInt32LE(sampleCount*2,40);for(let i=0;i<sampleCount;i++)pcm.writeInt16LE(Math.round(9000*Math.sin(i*2*Math.PI*440/48000)),44+i*2);
 await writeFile(wav,pcm);
 try{
-  server=spawn(exe,['--web-test-server'],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+  server=spawn(exe,['--web-test-server-fast'],{windowsHide:true,stdio:['pipe','pipe','pipe']});
   server.stdout.on('data',b=>serverOut+=b);server.stderr.on('data',b=>serverErr+=b);
   const line=await until(()=>serverOut.match(/URL=(https:\/\/\S+)/),10000);
   const url=new URL(line[1]);
@@ -42,11 +42,18 @@ try{
   try{await until(()=>evaluate("document.getElementById('status').textContent==='En directo' && parseFloat(document.getElementById('level').style.width)>25"),20000);}catch(e){throw Error('Browser failed: '+await evaluate("document.getElementById('hint').textContent")+' | '+browserErr.slice(-1000));}
   await sleep(700);
   assert.equal(await evaluate("document.getElementById('status').textContent"),'En directo');
+  assert.equal(await evaluate("new URLSearchParams(location.hash.slice(1)).get('frame')"),'240');
+  assert(await evaluate("document.querySelector('script[src*=mic]').src.includes('v=019')"),'New web version unavailable');
+  const stats=await evaluate("document.getElementById('stats').textContent");
+  console.log('Browser link: '+stats);
   const level=await evaluate("document.getElementById('db').textContent");
   server.stdin.write('\n');
   await until(()=>serverOut.includes('PEERS='),10000);
   const result=serverOut.match(/PEERS=(\d+) FRAMES=(\d+) FILTERED=([\d.eE+-]+) ERRORS=(\d+)/);
   assert(result&&Number(result[1])===1&&Number(result[2])>4800&&Number(result[3])>0&&Number(result[4])===0,'No valid audio at receiver: '+(result?result[0]:'missing counters')+' meter='+level);
+  const counters=serverOut.match(/RECEIVED=(\d+) MISSING=(\d+) LATE=(\d+) UNDERRUNS=(\d+) DROPPED=(\d+) JITTER_MS=(\d+) OUTPUT_MS=(\d+) PLAYED=(\d+) GAP_MAX_MS=(\d+)/);
+  assert(counters&&Number(counters[1])>50&&Number(counters[4])===0&&Number(counters[5])===0&&Number(counters[6])<=30&&Number(counters[8])>0,'Bad low-latency counters');
+  console.log(counters[0]);
   await until(()=>evaluate("document.getElementById('status').textContent==='Sin conectar'"),5000);
   console.log('Chromium: secure context, permission, AudioWorklet, LAN WS/AES-GCM, synthetic capture, meter '+level+', server '+result[0]+', disconnect OK');
 }finally{

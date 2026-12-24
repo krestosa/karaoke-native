@@ -23,7 +23,7 @@ async function until(fn,ms=10000){const end=Date.now()+ms;while(Date.now()<end){
 try{
   server=spawn(exe,[fast?'--web-test-server-fast':'--web-test-server'],{windowsHide:true,stdio:['pipe','pipe','pipe']});server.stdout.on('data',b=>out+=b);server.stderr.on('data',b=>err+=b);
   const line=await until(()=>{if(server.exitCode!==null)throw Error('Test server exited: '+err);return out.match(/URL=(https:\/\/\S+)/);});
-  const url=new URL(line[1]);url.searchParams.set('v','090');
+  const url=new URL(line[1]);url.searchParams.set('v','019');
   sh("am start -a android.intent.action.VIEW -d '"+url.href+"' -p com.brave.browser");
   await sleep(1300);
   let xml=ui();const start=node(xml,'Activar micrófono');
@@ -48,8 +48,8 @@ try{
   assert(result,'Missing server counters');console.log(result[0]);
   const counters=Object.fromEntries([...result[0].matchAll(/([A-Z_]+)=([\d.eE+-]+)/g)].map(m=>[m[1],Number(m[2])]));
   assert(counters.PEERS===1&&counters.ERRORS===0,'Invalid receiver');
-  assert(counters.RECEIVED>=500,'Insufficient received blocks');
-  if(fast){assert(counters.JITTER_MS<=40,'Fast mode exceeded queue cap');assert(counters.PLAYED>0,'Fast mode did not play audio');}
+  assert(counters.RECEIVED>=1000,'Insufficient received blocks');
+  if(fast){assert(counters.JITTER_MS<=30,'Fast mode exceeded queue cap');assert(counters.PLAYED>0,'Fast mode did not play audio');}
   else{assert(counters.PLAYED>=counters.RECEIVED*0.95,'Too few blocks played');assert((counters.MISSING+counters.LATE)/counters.RECEIVED<0.03,'Excessive receiver losses');}
   assert(counters.UNDERRUNS===0&&counters.DROPPED===0,'Output discontinuity');
 }finally{

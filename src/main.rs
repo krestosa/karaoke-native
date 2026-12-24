@@ -42,7 +42,7 @@ fn main() {
         }
         return;
     }
-    if std::env::args().any(|a| a == "--lan-test") {
+    if std::env::args().any(|a| a == "--lan-test" || a == "--lan-test-fast") {
         if let Err(e) = lan::loopback_test() {
             eprintln!("{e}");
             std::process::exit(1);

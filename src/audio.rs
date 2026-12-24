@@ -260,7 +260,11 @@ fn render<T: SizedSample + FromSample<f32>>(
             let period = quantum.max((ir / 100) as usize);
             let mut silent = 0u64;
             let target = if output_clocked {
-                network_target.max(quantum + 4)
+                if m.low_latency.load(Relaxed) != 0 {
+                    quantum + 4
+                } else {
+                    network_target.max(quantum + 4)
+                }
             } else {
                 local_target(period) + local_extra
             };

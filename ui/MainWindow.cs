@@ -42,7 +42,8 @@ public sealed class MainWindow : Window
     readonly UISettings system=new();
     readonly IntPtr hwnd;
     Snapshot snapshot=new();
-    bool showMetrics,fast,closed,settingsOpen,mixerOpen;
+    bool showMetrics,closed,settingsOpen,mixerOpen;
+    bool fast=true;
     Flyout? settingsFlyout,mixerFlyout;
     ContentDialog? dialog;
     StackPanel? mixerCards;
