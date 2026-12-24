@@ -20,6 +20,13 @@ pub struct Metrics {
     pub underruns: AtomicU64,
     pub dropped: AtomicU64,
     pub errors: AtomicU64,
+    pub received: AtomicU64,
+    pub played: AtomicU64,
+    pub arrival_gap_ms: AtomicU32,
+    pub late: AtomicU64,
+    pub missing: AtomicU64,
+    pub jitter_frames: AtomicU32,
+    pub output_queue: AtomicU32,
 }
 impl Metrics {
     pub fn set_gain(&self, v: f32) {
@@ -68,7 +75,7 @@ impl Monitor {
         let ic = i.default_input_config().map_err(|e| e.to_string())?;
         let oc = o.default_output_config().map_err(|e| e.to_string())?;
         let or = oc.sample_rate().0;
-        let (producer, consumer) = HeapRb::<f32>::new((RATE / 8) as usize).split();
+        let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
         let (visual, history) = HeapRb::<f32>::new(512).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
@@ -174,7 +181,7 @@ fn render<T: SizedSample + FromSample<f32>>(
     or: u32,
 ) -> Result<Stream, String> {
     let channels = c.channels as usize;
-    let target = (ir / 50).max(1) as usize;
+    let target = (ir * 15 / 1000).max(1) as usize;
     let mut started = false;
     let (mut prev, mut next, mut frac) = (0.0f32, 0.0f32, 0.0f64);
     let mut gain = 0.0f32;
@@ -184,14 +191,16 @@ fn render<T: SizedSample + FromSample<f32>>(
         move |data: &mut [T], _| {
             let mut misses = 0;
             let mut dropped = 0;
+            let target = target.max(data.len() / channels + 4);
             if q.len() > target * 3 {
                 while q.len() > target * 2 {
                     q.pop();
                     dropped += 1;
                 }
             }
+            m.output_queue.store(q.len() as u32, Relaxed);
             let drift =
-                ((q.len() as f64 - target as f64) / target as f64 * 0.003).clamp(-0.01, 0.01);
+                ((q.len() as f64 - target as f64) / target as f64 * 0.001).clamp(-0.004, 0.004);
             let step = ir as f64 / or as f64 * (1.0 + drift);
             for frame in data.chunks_exact_mut(channels) {
                 if !started && q.len() >= target {
@@ -255,7 +264,7 @@ impl RemoteOutput {
             .ok_or("No hay salida")?;
         let oc = o.default_output_config().map_err(|e| e.to_string())?;
         let or = oc.sample_rate().0;
-        let (producer, consumer) = HeapRb::<f32>::new((RATE / 8) as usize).split();
+        let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
         m.noise.store(noise.to_bits(), Relaxed);

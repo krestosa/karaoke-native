@@ -92,7 +92,9 @@ impl Denoiser {
             let dry = self.dry[i] / 32767.0;
             // In dB space the strength control gives an even progression in suppression.
             let wet = self.wet[i] / 32767.0;
-            let gate = attenuation.max(0.012).powf(self.blend);
+            // Preserve music and sustained notes at low/medium strengths; strong voice gating only near maximum.
+            let gate_strength = ((self.blend - 0.5) * 2.0).clamp(0.0, 1.0);
+            let gate = attenuation.max(0.012).powf(gate_strength);
             let sample = (dry + (wet - dry) * self.blend) * gate;
             emit(
                 dry,

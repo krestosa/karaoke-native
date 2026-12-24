@@ -267,7 +267,7 @@ impl App {
             input: 0,
             output: 0,
             gain: 0.2,
-            noise: 0.85,
+            noise: 0.15,
             raw: 0.0,
             filtered: 0.0,
             settings: false,
@@ -384,16 +384,25 @@ impl App {
             });
             ui.label(
                 RichText::new(
-                    "Escaneá con Chrome actualizado. Permití micrófono y acceso a la red local.",
+                    "Escaneá con Brave o Chrome actualizado. Permití micrófono y acceso a la red local.",
                 )
                 .color(MUTED)
                 .size(12.),
             );
 
-            ui.small(format!(
-                "Red de confianza · Audio cifrado · Salida {} Hz",
-                self.lan.as_ref().unwrap().output.rate
-            ));
+            if let Some(l) = &self.lan {
+                let m = &l.output.metrics;
+                ui.small(format!(
+                    "Cola LAN {} ms · salida {} ms · {} bloques perdidos",
+                    m.jitter_frames.load(Relaxed) * 10,
+                    m.output_queue.load(Relaxed) * 1000 / 48000,
+                    m.missing.load(Relaxed)
+                ));
+                ui.small(format!(
+                    "PCM 48 kHz · Salida {} Hz · Usá auriculares.",
+                    l.output.rate
+                ));
+            }
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {

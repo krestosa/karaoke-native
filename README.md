@@ -1,4 +1,4 @@
-# Karaoke Native 0.7
+# Karaoke Native 0.8
 
 Monitor de micrófonos portátil para Windows 11 x64. Un único Karaoke.exe, Rust/egui, WASAPI, RNNoise integrado, Mica real mediante DWM y ventana flotante para DeskPilot. La interfaz de escritorio recrea geometría y estados de controles WinUI 3; no requiere Windows App SDK, WebView, ni runtimes de terceros.
 
@@ -14,7 +14,7 @@ Página pública: https://krestosa.github.io/karaoke-mic/ (repositorio separado,
 
 Sin certificados locales, APK ni Android SDK. No se alteran firewall, router ni permisos de seguridad. Si Windows bloquea la conexión, autorizar Karaoke.exe en la red de confianza. No abrir puertos a Internet.
 
-PCM mono 48 kHz, bloques de 10 ms y buffer de jitter, sin WebRTC/Opus. La latencia real depende del navegador, Wi-Fi y audio de PC; no se midió físicamente. Supresión RNNoise de intensidad ajustable, con medición de señal antes/después del filtro. El modelo de voz puede afectar notas sostenidas.
+PCM mono 48 kHz sin compresión, bloques de 10 ms. AudioWorklet conectado directamente a un Web Worker por MessageChannel: transporte y cifrado fuera de la interfaz. El servidor mantiene colas acotadas, TCP_NODELAY y temporización multimedia de Windows. Se descarta una cola vencida en lugar de aumentar indefinidamente el retardo. Los indicadores muestran RTT de aplicación, profundidad de las colas del receptor y bloques descartados o ausentes (no latencia acústica de extremo a extremo). La latencia real depende del navegador, Wi-Fi y audio de PC; no se midió físicamente. Supresión RNNoise de intensidad ajustable, con medición de señal antes/después del filtro. El modelo de voz puede afectar notas sostenidas.
 
 ## Fuente de diseño Windows
 Referencia MIT de Microsoft WinUI: https://github.com/microsoft/microsoft-ui-xaml/tree/9b135f0e2fc8a41b73e5603ed082be25c0795a37/controls/dev/CommonStyles
@@ -31,5 +31,6 @@ cargo build --release --locked
 target/release/karaoke-native.exe --audio-test
 target/release/karaoke-native.exe --lan-test
 node tests/browser-smoke.mjs target/release/karaoke-native.exe <ruta Chromium>
+node tests/phone-smoke.mjs target/release/karaoke-native.exe <ruta adb.exe> (teléfono conectado, Brave visible; usa salida silenciada y detiene la captura al terminar)
 
-El test del navegador visita GitHub Pages realmente, concede permisos ordinarios en un perfil aislado, usa audio sintético y verifica recepción de PCM en Rust y cierre. No ignora errores de certificado. Pruebas de cuatro clientes sintéticos, clave incorrecta, quinto cliente rechazado, manipulación de paquetes y cierre. El audio de prueba va a salida silenciada. No se probó aún Android/iOS físico ni latencia real.
+El test del navegador visita GitHub Pages realmente, concede permisos ordinarios en un perfil aislado, usa audio sintético y verifica recepción de PCM en Rust y cierre. No ignora errores de certificado. Pruebas de cuatro clientes sintéticos, clave incorrecta, quinto cliente rechazado, manipulación de paquetes y cierre. El audio de prueba va a salida silenciada. Se verificó captura y conexión en Moto G84 5G con Brave mediante ADB. En la prueba 0.8 se recibieron 1089 bloques, se procesaron 1077 y quedaron 12 en cola; 2 bloques ausentes, 0 tardíos, 0 underruns de salida. RTT observado 9 ms; separación máxima entre llegadas 106 ms. La cola adaptativa conserva ráfagas de hasta 120 ms de objetivo y tiene límite absoluto de 160 ms. Estos valores no representan latencia acústica total; no se ha medido latencia acústica ni se ha evaluado subjetivamente el canto. No se probó iOS.

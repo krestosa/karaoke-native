@@ -38,11 +38,51 @@ fn nonce(challenge: &[u8; 8], seq: u32) -> [u8; 12] {
 fn cipher(key: &[u8; 32]) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(key).unwrap()
 }
+// Scoped Windows multimedia scheduling. Restored on thread exit.
+struct RealtimeTiming {
+    timer: bool,
+    task: *mut std::ffi::c_void,
+}
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+#[link(name = "avrt")]
+unsafe extern "system" {
+    fn AvSetMmThreadCharacteristicsW(name: *const u16, index: *mut u32) -> *mut std::ffi::c_void;
+    fn AvRevertMmThreadCharacteristics(handle: *mut std::ffi::c_void) -> i32;
+}
+impl RealtimeTiming {
+    fn new() -> Self {
+        unsafe {
+            let timer = timeBeginPeriod(1) == 0;
+            let name: [u16; 6] = [65, 117, 100, 105, 111, 0];
+            let mut index = 0;
+            let task = AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index);
+            Self { timer, task }
+        }
+    }
+}
+impl Drop for RealtimeTiming {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.task.is_null() {
+                AvRevertMmThreadCharacteristics(self.task);
+            }
+            if self.timer {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 struct Packet {
     id: u64,
     seq: u32,
     rate: u32,
     samples: Vec<i16>,
+    arrived: Instant,
 }
 struct Peer {
     id: u64,
@@ -54,12 +94,17 @@ struct Peer {
     resample: Resampler,
     denoise: Denoiser,
     misses: u8,
+    last_sample: f32,
+    discontinuity: bool,
+    evicted: u64,
+    target: usize,
+    gap_ms: u32,
 }
 impl Peer {
     fn new(p: &Packet) -> Self {
         Self {
             id: p.id,
-            last: Instant::now(),
+            last: p.arrived,
             rate: p.rate,
             next: p.seq,
             started: false,
@@ -67,32 +112,58 @@ impl Peer {
             resample: Resampler::new(p.rate),
             denoise: Denoiser::new(),
             misses: 0,
+            last_sample: 0.0,
+            discontinuity: true,
+            evicted: 0,
+            target: 6,
+            gap_ms: 0,
         }
     }
     fn accept(&mut self, p: Packet) -> bool {
         if p.rate != self.rate || p.seq < self.next || self.packets.contains_key(&p.seq) {
             return false;
         }
-        // A long discontinuity resets the playout queue, rather than building latency.
-        if p.seq - self.next > 24 {
+        // Preserve short arrival bursts, but never accumulate an unbounded queue.
+        let gap = p
+            .arrived
+            .saturating_duration_since(self.last)
+            .as_millis()
+            .min(1000) as u32;
+        self.last = p.arrived;
+        self.gap_ms = self.gap_ms.max(gap);
+        if gap > 20 {
+            self.target = self.target.max(((gap as usize + 9) / 10 + 1).clamp(3, 12));
+        }
+        if p.seq.saturating_sub(self.next) > 100 {
+            self.evicted += self.packets.len() as u64;
             self.packets.clear();
             self.next = p.seq;
             self.started = false;
-            self.misses = 0;
-            self.resample = Resampler::new(self.rate);
-            self.denoise = Denoiser::new();
+            self.discontinuity = true;
         }
-        if self.packets.len() >= 12 {
-            return false;
-        }
-        self.last = Instant::now();
         self.packets.insert(p.seq, p.samples);
+        let cap = (self.target + 4).clamp(10, 16);
+        while self.packets.len() > cap {
+            self.packets.pop_first();
+            self.evicted += 1;
+            self.discontinuity = true;
+        }
+        if self.discontinuity {
+            if let Some((&first, _)) = self.packets.first_key_value() {
+                self.next = self.next.max(first);
+            }
+        }
         true
     }
-    fn tick(&mut self, strength: f32, raw: &mut [f32; FRAME], filtered: &mut [f32; FRAME]) -> bool {
+    fn tick(
+        &mut self,
+        strength: f32,
+        raw: &mut [f32; FRAME],
+        filtered: &mut [f32; FRAME],
+    ) -> Option<bool> {
         if !self.started {
-            if self.packets.len() < 3 {
-                return false;
+            if self.packets.len() < self.target {
+                return None;
             }
             if let Some((&first, _)) = self.packets.first_key_value() {
                 self.next = first;
@@ -106,16 +177,33 @@ impl Peer {
             self.next = self.next.saturating_add(1);
         } else if self.packets.is_empty() {
             self.misses += 1;
-            if self.misses >= 3 {
+            if self.misses >= 1 {
                 self.started = false;
+                self.target = (self.target + 1).min(12);
                 self.misses = 0;
             }
         } else {
             self.next = self.next.saturating_add(1);
         }
         let mut k = 0usize;
+        let previous = self.last_sample;
+        let missing = packet.is_none();
+        let crossfade = self.discontinuity;
+        self.discontinuity = missing;
         for n in 0..self.rate as usize / 100 {
-            let s = packet.as_ref().map(|v| v[n] as f32 / 32768.).unwrap_or(0.0);
+            let s = packet
+                .as_ref()
+                .map(|v| {
+                    let x = v[n] as f32 / 32768.;
+                    // Short crossfade at a discontinuity; never replay a stale block.
+                    if crossfade && n < 32 {
+                        previous + (x - previous) * (n + 1) as f32 / 32.
+                    } else {
+                        x
+                    }
+                })
+                .unwrap_or_else(|| previous * (1.0 - (n as f32 / 64.0)).max(0.0));
+            self.last_sample = s;
             self.resample.push(s, |x| {
                 self.denoise.push(x, strength, |a, b| {
                     if k < FRAME {
@@ -126,7 +214,7 @@ impl Peer {
                 });
             });
         }
-        true
+        Some(!missing)
     }
 }
 
@@ -138,6 +226,7 @@ fn network(
     mut out: HeapProducer<f32>,
     mut history: HeapProducer<f32>,
 ) {
+    let _timing = RealtimeTiming::new();
     let mut peers: Vec<Peer> = Vec::new();
     let period = Duration::from_millis(10);
     let mut next_tick = Instant::now();
@@ -151,6 +240,10 @@ fn network(
                 Ok(p) => p,
                 Err(_) => break,
             };
+            if p.arrived.elapsed() > Duration::from_millis(100) {
+                m.late.fetch_add(1, Relaxed);
+                continue;
+            }
             let peer = if let Some(i) = peers.iter().position(|s| s.id == p.id) {
                 &mut peers[i]
             } else {
@@ -160,13 +253,19 @@ fn network(
                 peers.push(Peer::new(&p));
                 peers.last_mut().unwrap()
             };
-            peer.accept(p);
+            if peer.accept(p) {
+                m.received.fetch_add(1, Relaxed);
+                m.late.fetch_add(std::mem::take(&mut peer.evicted), Relaxed);
+                m.arrival_gap_ms.fetch_max(peer.gap_ms, Relaxed);
+            } else {
+                m.late.fetch_add(1, Relaxed);
+            }
         }
         let now = Instant::now();
         peers.retain(|p| now.saturating_duration_since(p.last) < Duration::from_secs(2));
         count.store(peers.len(), Relaxed);
         if now >= next_tick {
-            if now.duration_since(next_tick) > period * 3 {
+            if now.duration_since(next_tick) > period * 2 {
                 next_tick = now;
             }
             next_tick += period;
@@ -175,10 +274,23 @@ fn network(
             let mut filtered = [0.0; FRAME];
             let mut active = 0usize;
             for p in &mut peers {
-                if p.tick(strength, &mut raw, &mut filtered) {
+                if let Some(valid) = p.tick(strength, &mut raw, &mut filtered) {
                     active += 1;
+                    if !valid {
+                        m.missing.fetch_add(1, Relaxed);
+                    } else {
+                        m.played.fetch_add(1, Relaxed);
+                    }
                 }
             }
+            m.jitter_frames.store(
+                peers
+                    .iter()
+                    .map(|p| p.packets.len() as u32)
+                    .max()
+                    .unwrap_or(0),
+                Relaxed,
+            );
             let mix = 1.0 / (active.max(1) as f32).sqrt();
             let mut dropped = 0;
             for i in 0..FRAME {
@@ -232,6 +344,7 @@ struct Shared {
     tx: SyncSender<Packet>,
     active: Arc<AtomicUsize>,
     ids: Arc<AtomicU64>,
+    metrics: Arc<Metrics>,
 }
 fn open(c: &Aes256Gcm, challenge: &[u8; 8], seq: u32, bytes: &[u8]) -> Option<Vec<u8>> {
     c.decrypt(Nonce::from_slice(&nonce(challenge, seq)), bytes)
@@ -289,14 +402,30 @@ fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
                     .chunks_exact(2)
                     .map(|b| i16::from_le_bytes([b[0], b[1]]))
                     .collect();
-                let _ = state.tx.try_send(Packet {
-                    id,
-                    seq,
-                    rate: 48000,
-                    samples,
-                });
-                if ack.elapsed() > Duration::from_millis(250) {
-                    if ws.send(Message::text("ack")).is_err() {
+                if state
+                    .tx
+                    .try_send(Packet {
+                        id,
+                        seq,
+                        rate: 48000,
+                        samples,
+                        arrived: Instant::now(),
+                    })
+                    .is_err()
+                {
+                    state.metrics.late.fetch_add(1, Relaxed);
+                }
+                if ack.elapsed() > Duration::from_millis(100) {
+                    let m = &state.metrics;
+                    let report = format!(
+                        "ack:{seq}:{}:{}:{}:{}:{}",
+                        m.jitter_frames.load(Relaxed) * 10,
+                        m.output_queue.load(Relaxed) * 1000 / 48000,
+                        m.missing.load(Relaxed),
+                        m.received.load(Relaxed),
+                        m.late.load(Relaxed)
+                    );
+                    if ws.send(Message::text(report)).is_err() {
                         break;
                     }
                     ack = Instant::now();
@@ -312,6 +441,7 @@ fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
     let _ = ws.close(None);
 }
 fn serve(stream: TcpStream, state: Shared) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -319,7 +449,7 @@ fn serve(stream: TcpStream, state: Shared) {
         .max_message_size(Some(4096))
         .max_frame_size(Some(4096))
         .max_write_buffer_size(65536)
-        .write_buffer_size(4096);
+        .write_buffer_size(0);
     let callback = |request: &tungstenite::handshake::server::Request,
                     response: tungstenite::handshake::server::Response| {
         if request.uri().path() == "/audio"
@@ -372,7 +502,7 @@ impl Lan {
         let url = format!("{PAGE}#host={ip}:{port}&key={}", hex::encode(key));
         let stop = Arc::new(AtomicBool::new(false));
         let peers = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::sync_channel(128);
+        let (tx, rx) = mpsc::sync_channel(64);
         let (s, c, m) = (stop.clone(), peers.clone(), output.metrics.clone());
         let worker = thread::spawn(move || network(rx, s, c, m, p, visual));
         let state = Shared {
@@ -381,6 +511,7 @@ impl Lan {
             tx,
             active: Arc::new(AtomicUsize::new(0)),
             ids: Arc::new(AtomicU64::new(1)),
+            metrics: output.metrics.clone(),
         };
         let server = thread::spawn(move || {
             let connections = Arc::new(AtomicUsize::new(0));
@@ -455,20 +586,44 @@ mod tests {
         assert!(open(&c, &n, 1, &p).is_none());
     }
     #[test]
+    fn bounded_backlog_keeps_newest() {
+        let mk = |seq| Packet {
+            id: 1,
+            seq,
+            rate: 48000,
+            samples: vec![seq as i16; FRAME],
+            arrived: Instant::now(),
+        };
+        let mut p = Peer::new(&mk(0));
+        for seq in 0..100 {
+            assert!(p.accept(mk(seq)));
+            assert!(p.packets.len() <= 16);
+        }
+        assert_eq!(p.packets.last_key_value().unwrap().0, &99);
+        assert!(p.packets.first_key_value().unwrap().0 >= &84);
+        assert!(p.evicted >= 84);
+        let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
+        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
+        assert!(p.next >= 85);
+        assert!(!p.accept(mk(1)));
+    }
+    #[test]
     fn jitter_rejects_replay() {
         let mk = |seq| Packet {
             id: 1,
             seq,
             rate: 48000,
             samples: vec![2000; 480],
+            arrived: Instant::now(),
         };
         let mut p = Peer::new(&mk(0));
+        p.target = 2;
         assert!(p.accept(mk(0)));
         assert!(!p.accept(mk(0)));
         assert!(p.accept(mk(2)));
         assert!(p.accept(mk(1)));
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
-        assert!(p.tick(0., &mut a, &mut b));
+        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
         assert!(!p.accept(mk(0)));
     }
 }
@@ -555,11 +710,12 @@ pub fn browser_test_server() -> Result<(), String> {
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
     println!(
-        "PEERS={} FRAMES={} FILTERED={} ERRORS={}",
+        "PEERS={} FRAMES={} FILTERED={} ERRORS={} RECEIVED={} MISSING={} LATE={} UNDERRUNS={} DROPPED={} JITTER_MS={} OUTPUT_MS={} PLAYED={} GAP_MAX_MS={}",
         lan.peers.load(Relaxed),
         lan.output.metrics.processed.load(Relaxed),
         f32::from_bits(lan.output.metrics.filtered_rms.load(Relaxed)),
-        lan.output.metrics.errors.load(Relaxed)
+        lan.output.metrics.errors.load(Relaxed),
+        lan.output.metrics.received.load(Relaxed),lan.output.metrics.missing.load(Relaxed),lan.output.metrics.late.load(Relaxed),lan.output.metrics.underruns.load(Relaxed),lan.output.metrics.dropped.load(Relaxed),lan.output.metrics.jitter_frames.load(Relaxed)*10,lan.output.metrics.output_queue.load(Relaxed)*1000/48000,lan.output.metrics.played.load(Relaxed),lan.output.metrics.arrival_gap_ms.load(Relaxed)
     );
     Ok(())
 }
