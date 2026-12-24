@@ -254,12 +254,19 @@ impl Engine {
         }
         json!({"sources":sources,"pc":self.monitor.is_some(),"lan":self.lan.is_some(),"metrics":metrics,"error":self.monitor.as_ref().is_some_and(|m|m.metrics.errors.load(Relaxed)>0)||self.lan.as_ref().is_some_and(|l|l.output.metrics.errors.load(Relaxed)>0)})
     }
-    fn controls(&mut self, id: u64, gain: f32) -> Result<(), String> {
+    fn controls(&mut self, id: u64, gain: f32, deferred: bool) -> Result<(), String> {
         if !gain.is_finite() || !(0.0..=1.0).contains(&gain) {
             return Err("Ajuste fuera de rango".into());
         }
+        let save = |key: &str| {
+            if deferred {
+                lan::profiles::stage_gain(key, gain)
+            } else {
+                lan::profiles::update(key, None, Some(gain))
+            }
+        };
         if id == 0 {
-            lan::profiles::update(&self.local.key, None, Some(gain))?;
+            save(&self.local.key)?;
             self.gain = gain;
             if let Some(m) = &self.monitor {
                 m.metrics.set_gain(gain);
@@ -271,7 +278,7 @@ impl Engine {
         let s = map.get(&id).cloned().ok_or("Micrófono desconectado")?;
         drop(map);
         if let Some(d) = &s.identity {
-            lan::profiles::update(&d.key, None, Some(gain))?;
+            save(&d.key)?;
         }
         s.metrics.set_gain(gain);
         s.customized.store(true, Relaxed);
@@ -399,7 +406,18 @@ pub unsafe extern "C" fn karaoke_lan(p: *mut Engine, on: i32) -> *mut c_char {
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_controls(p: *mut Engine, id: u64, g: f32) -> *mut c_char {
-    result((&mut *p).controls(id, g))
+    result((&mut *p).controls(id, g, false))
+}
+/// # Safety
+/// Same live, exclusively accessed engine contract as karaoke_controls.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_controls_live(p: *mut Engine, id: u64, g: f32) -> *mut c_char {
+    result((&mut *p).controls(id, g, true))
+}
+// No engine pointer: safe to run on a dedicated worker.
+#[no_mangle]
+pub extern "C" fn karaoke_profiles_flush() -> *mut c_char {
+    result(lan::profiles::flush())
 }
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.

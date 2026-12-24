@@ -23,7 +23,10 @@ internal sealed class Engine : IDisposable
     public Snapshot Snapshot()=>Read<Snapshot>(karaoke_snapshot(handle));
     public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
     public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
-    public Result Set(Mic mic)=>Read<Result>(karaoke_controls(handle,mic.Id,mic.Gain));
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_controls_live(IntPtr p,ulong id,float gain);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_profiles_flush();
+    public Result Set(Mic mic)=>Read<Result>(karaoke_controls_live(handle,mic.Id,mic.Gain));
+    public static Result FlushProfiles()=>Read<Result>(karaoke_profiles_flush());
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_rename(IntPtr p,ulong id,byte[] data,nuint len);
     public Result Rename(ulong id,string name){var data=System.Text.Encoding.UTF8.GetBytes(name);return Read<Result>(karaoke_rename(handle,id,data,(nuint)data.Length));}
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_exclusive_output(IntPtr p,int on);

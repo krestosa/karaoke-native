@@ -18,6 +18,8 @@ namespace Karaoke;
 public sealed class MainWindow : Window
 {
     readonly Engine engine=new();
+    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer profileTimer;
+    bool profileSaving,profileDirty;
     readonly Grid root=new();
     readonly TitleBar titleBar=new(){Title="Karaoke"};
     readonly Wave wave=new();
@@ -67,6 +69,15 @@ public sealed class MainWindow : Window
     [DllImport("user32.dll")] static extern bool KillTimer(IntPtr h,nuint id);
     public MainWindow(){
         Title="Karaoke";
+        profileTimer=DispatcherQueue.CreateTimer();profileTimer.Interval=TimeSpan.FromMilliseconds(350);profileTimer.IsRepeating=false;
+        profileTimer.Tick+=async(_,_)=>{
+            if(closed||profileSaving||!profileDirty)return;
+            profileSaving=true;profileDirty=false;
+            try{
+                var r=await Task.Run(Engine.FlushProfiles);
+                if(!r.Ok&&!closed)await Error(r.Error??"No se pudo guardar la sensibilidad. Vuelve a ajustar el control para reintentar.");
+            }finally{profileSaving=false;if(!closed&&profileDirty){profileTimer.Stop();profileTimer.Start();}}
+        };
         var shell=new Grid();shell.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});shell.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
         shell.Children.Add(titleBar);Grid.SetRow(root,1);shell.Children.Add(root);Content=shell;
         ExtendsContentIntoTitleBar=true;SetTitleBar(titleBar);
@@ -122,7 +133,7 @@ public sealed class MainWindow : Window
             ApplyAccent();Refresh();
             if(!SetWindowSubclass(hwnd,nativeProc,TimerId,0)||SetTimer(hwnd,TimerId,20,IntPtr.Zero)==0)throw new InvalidOperationException("No se pudo iniciar el reloj de audio.");
         };
-        Closed+=(_,_)=>{closed=true;qrWindow?.Close();media.Dispose();KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
+        Closed+=(_,_)=>{closed=true;profileTimer.Stop();var saved=Engine.FlushProfiles();if(!saved.Ok)System.Diagnostics.Debug.WriteLine(saved.Error);qrWindow?.Close();media.Dispose();KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
     }
     IntPtr NativeWindowProc(IntPtr h,uint msg,nuint w,IntPtr l,nuint id,nuint data){
         if(msg==EnterSizeMove)moving=true;
@@ -410,11 +421,14 @@ public sealed class MainWindow : Window
         }
         foreach(var m in snapshot.Sources){
             if(!cards.ContainsKey(m.Id)){
-                var c=new Card(m,engine);cards.Add(m.Id,c);
+                var c=new Card(m,engine,ScheduleProfileSave);cards.Add(m.Id,c);
                 if(m.Id==0)mixerCards.Children.Insert(0,c.Root);else mixerCards.Children.Add(c.Root);
             }
         }
         foreach(var m in snapshot.Sources)if(cards.TryGetValue(m.Id,out var card))card.Update(m);
+    }
+    void ScheduleProfileSave(){
+        profileDirty=true;profileTimer.Stop();profileTimer.Start();
     }
     sealed class Card{
         public Border Root{get;}
@@ -422,7 +436,7 @@ public sealed class MainWindow : Window
         readonly TextBlock state,sensitivityLabel,title,device,feedback;
         readonly ProgressBar meter;readonly Slider sensitivity;readonly Engine engine;Mic mic;
         bool updating;
-        public Card(Mic m,Engine e){
+        public Card(Mic m,Engine e,Action scheduleSave){
             mic=m;engine=e;var stack=new StackPanel{Width=205,Spacing=5};
             title=new TextBlock{Text=m.Name,FontSize=15,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
             stack.Children.Add(title);
@@ -441,7 +455,7 @@ public sealed class MainWindow : Window
             AutomationProperties.SetName(sensitivity,m.Name+" sensibilidad");
             AutomationProperties.SetName(meter,"Nivel de entrada");
             save.Click+=(_,_)=>{var r=engine.Rename(mic.Id,rename.Text);feedback.Text=r.Ok?"Nombre guardado.":r.Error??"No se pudo guardar";feedback.Visibility=Visibility.Visible;};
-            sensitivity.ValueChanged+=(_,_)=>{if(updating)return;mic.Gain=(float)sensitivity.Value;var r=engine.Set(mic);if(!r.Ok){feedback.Text=r.Error??"No se pudo guardar";feedback.Visibility=Visibility.Visible;}Labels();};
+            sensitivity.ValueChanged+=(_,_)=>{if(updating)return;mic.Gain=(float)sensitivity.Value;var r=engine.Set(mic);if(!r.Ok){feedback.Text=r.Error??"No se pudo aplicar";feedback.Visibility=Visibility.Visible;}else scheduleSave();Labels();};
             Labels();Update(m);
             Root=new Border{Padding=new Thickness(12),CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(1),Child=stack};
             if(Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush",out var bg)&&bg is Brush brush)Root.Background=brush;

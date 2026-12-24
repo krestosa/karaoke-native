@@ -64,23 +64,45 @@ fn load_profiles() -> BTreeMap<String, Value> {
     }
     decode_profiles(&bytes)
 }
-fn store() -> &'static Mutex<BTreeMap<String, Value>> {
-    static STORE: OnceLock<Mutex<BTreeMap<String, Value>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(load_profiles()))
+struct ProfileStore {
+    saved: BTreeMap<String, Value>,
+    pending: BTreeMap<String, f32>,
+}
+fn store() -> &'static Mutex<ProfileStore> {
+    static STORE: OnceLock<Mutex<ProfileStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(ProfileStore {
+            saved: load_profiles(),
+            pending: BTreeMap::new(),
+        })
+    })
 }
 pub fn get(key: &str) -> (Option<String>, f32) {
     let s = store().lock().unwrap_or_else(|e| e.into_inner());
-    let v = s.get(key).unwrap_or(&Value::Null);
+    let v = s.saved.get(key).unwrap_or(&Value::Null);
     (
         v["alias"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        v["sensitivity"]
-            .as_f64()
-            .filter(|n| (0.0..=1.0).contains(n))
-            .unwrap_or(0.2) as f32,
+        s.pending.get(key).copied().unwrap_or_else(|| {
+            v["sensitivity"]
+                .as_f64()
+                .filter(|n| (0.0..=1.0).contains(n))
+                .unwrap_or(0.2) as f32
+        }),
     )
+}
+pub fn stage_gain(key: &str, gain: f32) -> Result<(), String> {
+    let mut s = store().lock().map_err(|_| "Configuración no disponible")?;
+    if !s.pending.contains_key(key) && s.pending.len() >= 256 {
+        return Err("Demasiados perfiles".into());
+    }
+    s.pending.insert(key.into(), gain);
+    Ok(())
+}
+pub fn flush() -> Result<(), String> {
+    update_many(&[])
 }
 pub fn update(key: &str, alias: Option<&str>, gain: Option<f32>) -> Result<(), String> {
     update_many(&[(key, alias, gain)])
@@ -95,12 +117,33 @@ fn update_many(changes: &[(&str, Option<&str>, Option<f32>)]) -> Result<(), Stri
     // Serialize writers, but do not block audio-thread profile reads on filesystem I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().map_err(|_| "Configuración no disponible")?;
-    let mut s = store()
+    let pending = store()
         .lock()
         .map_err(|_| "Configuración no disponible")?
+        .pending
         .clone();
+    if changes.is_empty() && pending.is_empty() {
+        return Ok(());
+    }
+    let p = path().ok_or("Configuración local no disponible")?;
+    std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+    // A separate lock file stays stable while the JSON itself is replaced.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(p.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    // Merge with the latest committed disk state, not an earlier process's snapshot.
+    let mut s = load_profiles();
     let mut changed = false;
-    for &(key, alias, gain) in changes {
+    for (key, alias, gain) in pending
+        .iter()
+        .map(|(k, g)| (k.as_str(), None, Some(*g)))
+        .chain(changes.iter().copied())
+    {
         let old = s.get(key).cloned().unwrap_or_else(|| json!({}));
         let mut next = old.clone();
         if let Some(a) = alias {
@@ -118,26 +161,30 @@ fn update_many(changes: &[(&str, Option<&str>, Option<f32>)]) -> Result<(), Stri
         s.insert(key.into(), next);
         changed = true;
     }
-    if !changed {
-        return Ok(());
+    if changed {
+        let write = (|| {
+            let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+            let bytes = serde_json::to_vec(&s).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > PROFILE_LIMIT {
+                return Err("Configuración demasiado grande".into());
+            }
+            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+            let result = std::fs::rename(&tmp, &p).map_err(|e| e.to_string());
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            result
+        })();
+        write?;
     }
-    let write = (|| {
-        let p = path().ok_or("Configuración local no disponible")?;
-        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-        let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec(&s).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > PROFILE_LIMIT {
-            return Err("Configuración demasiado grande".into());
+    let mut cache = store().lock().map_err(|_| "Configuración no disponible")?;
+    cache.saved = s;
+    // A newer gain staged while I/O was in progress must survive this flush.
+    for (key, gain) in pending {
+        if cache.pending.get(&key) == Some(&gain) {
+            cache.pending.remove(&key);
         }
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        let result = std::fs::rename(&tmp, &p).map_err(|e| e.to_string());
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
-    })();
-    write?;
-    *store().lock().map_err(|_| "Configuración no disponible")? = s;
+    }
     Ok(())
 }
 #[cfg(test)]
