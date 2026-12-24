@@ -1,4 +1,4 @@
-# Karaoke Native 0.11
+# Karaoke Native 0.12
 
 Monitor de micrófonos para Windows 11 x64. La interfaz distribuida usa WinUI 3 real (Windows App SDK 1.8, .NET 8) y una biblioteca Rust con WASAPI, RNNoise y servidor LAN. Karaoke.exe es un único archivo distribuible autocontenido: el runtime se extrae automáticamente al primer arranque, sin instalador.
 
@@ -50,3 +50,7 @@ El receptor ahora produce audio según la ocupación de la cola consumida por WA
 ## Migración 0.11
 
 Los IDs de fuentes Wi-Fi son únicos por sesión y las entradas se eliminan al desconectarse; la UI actualiza el mezclador horizontal. El motor expone una ABI C de propiedad explícita y se usa desde el dispatcher WinUI. El botón central activa/desactiva el micrófono de PC; el botón QR inicia la recepción Wi-Fi y el diálogo permite detenerla. Las pruebas LAN verifican independencia de ganancia y puerta de ruido entre cuatro fuentes. La latencia del transporte no cambia por la migración de interfaz.
+
+## Interfaz 0.12
+
+El mezclador presenta dos sliders por fuente: volumen y cancelación. Cancelación establece un umbral RMS real de -60 a 0 dBFS y, de forma monotónica, la intensidad de RNNoise mediante 1-(1-v)^3. El extremo izquierdo desactiva ambos filtros; el extremo derecho puede cerrar incluso la voz. El nivel de entrada y el filtrado se muestran en dos medidores de solo lectura, con la misma escala de dBFS. No se integra Krisp: su SDK exige licencia comercial. QR y ajustes a la izquierda; pantalla completa y mezclador a la derecha. El botón de pantalla completa alterna la presentación y restaura el tamaño anterior; F11 también permite alternar.

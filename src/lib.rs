@@ -30,7 +30,7 @@ impl Engine {
             input: 0,
             output: 0,
             gain: 0.2,
-            noise: 0.65,
+            noise: suppression(0.3),
             threshold: 0.3,
             fast: false,
         }
@@ -55,7 +55,7 @@ impl Engine {
         let l = lan::Lan::start(
             self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
             1.,
-            0.65,
+            suppression(0.3),
             amplitude(0.3),
         )?;
         l.output.metrics.independent_sources.store(1, Relaxed);
@@ -100,13 +100,14 @@ impl Engine {
         }
         json!({"sources":sources,"pc":self.monitor.is_some(),"lan":self.lan.is_some(),"wave":wave,"metrics":metrics,"error":self.monitor.as_ref().is_some_and(|m|m.metrics.errors.load(Relaxed)>0)||self.lan.as_ref().is_some_and(|l|l.output.metrics.errors.load(Relaxed)>0)})
     }
-    fn controls(&mut self, id: u64, gain: f32, noise: f32, threshold: f32) -> Result<(), String> {
-        if ![gain, noise, threshold]
+    fn controls(&mut self, id: u64, gain: f32, threshold: f32) -> Result<(), String> {
+        if ![gain, threshold]
             .iter()
             .all(|v| v.is_finite() && *v >= 0. && *v <= 1.)
         {
             return Err("Ajuste fuera de rango".into());
         }
+        let noise = suppression(threshold);
         if id == 0 {
             self.gain = gain;
             self.noise = noise;
@@ -130,6 +131,10 @@ fn level(m: &Metrics, raw: bool) -> f32 {
     } else {
         m.gate_output.load(Relaxed)
     })
+}
+// One slider: exact RMS gate threshold and monotonic neural suppression.
+fn suppression(v: f32) -> f32 {
+    1.0 - (1.0 - v).powi(3)
 }
 fn amplitude(v: f32) -> f32 {
     if v <= 0. {
@@ -200,14 +205,8 @@ pub unsafe extern "C" fn karaoke_lan(p: *mut Engine, on: i32) -> *mut c_char {
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn karaoke_controls(
-    p: *mut Engine,
-    id: u64,
-    g: f32,
-    n: f32,
-    t: f32,
-) -> *mut c_char {
-    result((&mut *p).controls(id, g, n, t))
+pub unsafe extern "C" fn karaoke_controls(p: *mut Engine, id: u64, g: f32, t: f32) -> *mut c_char {
+    result((&mut *p).controls(id, g, t))
 }
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
@@ -266,5 +265,25 @@ pub unsafe extern "C" fn karaoke_qr(p: *mut Engine) -> *mut c_char {
         }
     } else {
         string(json!({"error":"Wi-Fi inactivo"}))
+    }
+}
+
+#[cfg(test)]
+mod controls_tests {
+    use super::*;
+    #[test]
+    fn single_noise_slider_is_monotonic_and_bypasses_at_zero() {
+        assert_eq!(suppression(0.), 0.);
+        assert_eq!(amplitude(0.), 0.);
+        assert_eq!(suppression(1.), 1.);
+        assert_eq!(amplitude(1.), 1.);
+        assert!((suppression(0.3) - 0.657).abs() < 1e-6);
+        for i in 1..=60 {
+            let v = i as f32 / 60.;
+            let previous = (i - 1) as f32 / 60.;
+            assert!(suppression(v) >= suppression(previous));
+            assert!(amplitude(v) > amplitude(previous));
+            assert!((normalized(amplitude(v)) - v).abs() < 1e-6);
+        }
     }
 }
