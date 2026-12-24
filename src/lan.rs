@@ -17,8 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
-const FRAME: usize = 240;
-pub const FRAME_MS: u32 = 5;
+const FRAME: usize = 48;
+pub const FRAME_MS: u32 = 1;
+const FAST_MIN: usize = 6;
+const FAST_MAX: usize = 20;
+const NORMAL_MAX: usize = 120;
+const MAX_BACKLOG: usize = 140;
 const MAX_PEERS: usize = 4;
 const PORT: u16 = 43822;
 const ORIGIN: &str = "https://krestosa.github.io";
@@ -124,11 +128,11 @@ impl Peer {
             last: p.arrived,
             next: p.seq,
             started: false,
-            packets: VecDeque::with_capacity(29),
+            packets: VecDeque::with_capacity(MAX_BACKLOG + 1),
             last_sample: 0.0,
             discontinuity: true,
             evicted: 0,
-            target: 6,
+            target: 30,
             gap_ms: 0,
             recent_gap: 0,
             adjust_at: p.arrived,
@@ -140,7 +144,7 @@ impl Peer {
     fn set_low_latency(&mut self, low: bool) {
         if self.low_latency != low {
             self.low_latency = low;
-            self.target = if low { 2 } else { 6 };
+            self.target = if low { FAST_MIN } else { 30 };
             self.excess_ticks = 0;
         }
     }
@@ -164,9 +168,10 @@ impl Peer {
         self.recent_gap = self.recent_gap.max(gap);
         // A one-off Wi-Fi stall must not permanently increase the playout delay.
         if p.arrived.saturating_duration_since(self.adjust_at) >= Duration::from_secs(2) {
-            let desired = ((self.recent_gap as usize).div_ceil(FRAME_MS as usize) + 1).clamp(2, 24);
+            let desired = ((self.recent_gap as usize).div_ceil(FRAME_MS as usize) + 1)
+                .clamp(FAST_MIN, NORMAL_MAX);
             if desired < self.target {
-                self.target = desired.max(self.target.div_ceil(2));
+                self.target = desired.max(self.target.div_ceil(3));
             } else {
                 self.target = desired;
             }
@@ -176,9 +181,9 @@ impl Peer {
         if gap > 2 * FRAME_MS {
             self.target = self
                 .target
-                .max(((gap as usize).div_ceil(FRAME_MS as usize) + 1).clamp(2, 24));
+                .max(((gap as usize).div_ceil(FRAME_MS as usize) + 1).clamp(FAST_MIN, NORMAL_MAX));
         }
-        if p.seq.saturating_sub(self.next) > 100 {
+        if p.seq.saturating_sub(self.next) > 500 {
             self.evicted += self.packets.len() as u64;
             self.packets.clear();
             self.next = p.seq;
@@ -191,12 +196,12 @@ impl Peer {
             .unwrap_or_else(|i| i);
         self.packets.insert(index, (p.seq, p.samples));
         if self.low_latency {
-            self.target = self.target.clamp(2, 4);
+            self.target = self.target.clamp(FAST_MIN, FAST_MAX);
         }
         let cap = if self.low_latency {
-            self.target + 4
+            self.target + 20
         } else {
-            (self.target + 4).clamp(7, 28)
+            (self.target + 20).clamp(35, MAX_BACKLOG)
         };
         while self.packets.len() > cap {
             self.packets.pop_front();
@@ -223,7 +228,7 @@ impl Peer {
     }
     fn tick(&mut self, frame: &mut [f32; FRAME]) -> Option<bool> {
         if self.low_latency {
-            while self.packets.len() > self.target + 4 {
+            while self.packets.len() > self.target + 20 {
                 self.packets.pop_front();
                 self.evicted += 1;
                 self.discontinuity = true;
@@ -244,12 +249,12 @@ impl Peer {
             self.started = true;
         }
         // Trim sustained excess one block at a time, not transient bursts.
-        if self.packets.len() > self.target + 1 {
+        if self.packets.len() > self.target + 5 {
             self.excess_ticks += 1;
         } else {
             self.excess_ticks = 0;
         }
-        if self.excess_ticks >= 12 {
+        if self.excess_ticks >= 60 {
             if self.take_next().is_some() {
                 self.evicted += 1;
                 self.next = self.next.saturating_add(1);
@@ -262,7 +267,11 @@ impl Peer {
             self.next = self.next.saturating_add(1);
         } else if self.packets.is_empty() {
             self.started = false;
-            self.target = (self.target + 1).min(if self.low_latency { 4 } else { 24 });
+            self.target = (self.target + 3).min(if self.low_latency {
+                FAST_MAX
+            } else {
+                NORMAL_MAX
+            });
         } else {
             self.next = self.next.saturating_add(1);
         }
@@ -281,7 +290,7 @@ impl Peer {
             }
         } else {
             for (n, out) in frame.iter_mut().enumerate() {
-                *out = previous * (1. - n as f32 / 64.).max(0.);
+                *out = previous * (1. - n as f32 / (FRAME - 1) as f32).max(0.);
             }
         }
         self.last_sample = frame[FRAME - 1];
@@ -307,7 +316,7 @@ fn network(
     let mut n = 0;
     while !stop.load(Relaxed) {
         let low = m.low_latency.load(Relaxed) != 0;
-        for _ in 0..64 {
+        for _ in 0..256 {
             let p = match rx.try_recv() {
                 Ok(p) => p,
                 Err(_) => break,
@@ -355,9 +364,9 @@ fn network(
         // wall timer. Keep one callback plus half a block ready; never free-run.
         let quantum = m.output_quantum.load(Relaxed) as usize;
         let desired = if low {
-            (quantum.max(FRAME * 2) + 48).min(FRAME * 8)
+            (quantum.max(FRAME * 2) + 48).min(FRAME * 40)
         } else {
-            (quantum + FRAME).clamp(FRAME * 3, FRAME * 10)
+            (quantum + FRAME * 5).clamp(FRAME * 15, FRAME * 50)
         };
         if out.len() < desired {
             let mut raw = [0.0; FRAME];
@@ -417,7 +426,7 @@ fn network(
             m.dropped.fetch_add(dropped, Relaxed);
             m.frames.fetch_add(FRAME as u64, Relaxed);
             m.processed.fetch_add(FRAME as u64, Relaxed);
-            if n >= 4 * FRAME {
+            if n >= 20 * FRAME {
                 let rms = (rms_filtered / n as f32).sqrt();
                 m.raw_rms
                     .store((rms_raw / n as f32).sqrt().to_bits(), Relaxed);
@@ -473,20 +482,22 @@ struct UdpPeer {
     budget: Instant,
     samples: usize,
     ack: Instant,
+    wire_blocks: Option<u32>,
 }
 fn decode_pcm(pcm: &[u8; FRAME * 2]) -> [i16; FRAME] {
     std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]))
 }
-fn decode_udp(
+fn decode_udp<'a>(
     c: &Aes256Gcm,
     challenge: &[u8; 8],
     seq: u32,
-    wire: &mut [u8],
-) -> Option<[i16; FRAME]> {
-    if wire.len() != FRAME * 2 + 16 {
+    wire: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    let data_len = wire.len().checked_sub(16)?;
+    if !matches!(data_len, 288 | 480) {
         return None;
     }
-    let (pcm, tag) = wire.split_at_mut(FRAME * 2);
+    let (pcm, tag) = wire.split_at_mut(data_len);
     c.decrypt_in_place_detached(
         Nonce::from_slice(&nonce(challenge, seq)),
         b"",
@@ -494,7 +505,7 @@ fn decode_udp(
         Tag::from_slice(tag),
     )
     .ok()?;
-    Some(decode_pcm((&*pcm).try_into().ok()?))
+    Some(pcm)
 }
 fn native_udp(socket: UdpSocket, state: Shared) {
     let _timing = RealtimeTiming::new();
@@ -544,6 +555,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
                     budget: now,
                     samples: 0,
                     ack: now,
+                    wire_blocks: None,
                 }
             });
             let mut reply = [0u8; 20];
@@ -577,37 +589,50 @@ fn native_udp(socket: UdpSocket, state: Shared) {
             let _ = socket.send_to(&reply, addr);
             continue;
         }
-        if n != 16 + FRAME * 2 + 16 || &buf[..4] != b"KMD2" || p.slot.is_none() {
+        if !matches!(n, 320 | 512) || &buf[..4] != b"KMD2" || p.slot.is_none() {
             continue;
         }
         let seq = u32::from_be_bytes(buf[12..16].try_into().unwrap());
         if seq >= 0x7fff_fffe || p.last.is_some_and(|s| seq <= s) {
             continue;
         }
-        let Some(samples) = decode_udp(&c, &p.challenge, seq, &mut buf[16..n]) else {
+        let Some(pcm) = decode_udp(&c, &p.challenge, seq, &mut buf[16..n]) else {
             continue;
         };
+        let blocks = (pcm.len() / (FRAME * 2)) as u32;
+        if p.wire_blocks.is_some_and(|v| v != blocks) {
+            continue;
+        }
+        let Some(base) = seq.checked_mul(blocks) else {
+            continue;
+        };
+        if base.checked_add(blocks - 1).is_none() {
+            continue;
+        }
+        p.wire_blocks = Some(blocks);
         p.last = Some(seq);
         p.seen = now;
         if now.saturating_duration_since(p.budget) >= Duration::from_secs(1) {
             p.budget = now;
             p.samples = 0;
         }
-        p.samples += FRAME;
+        p.samples += pcm.len() / 2;
         if p.samples > 76800 {
             continue;
         }
-        if state
-            .tx
-            .try_send(Packet {
-                id: p.id,
-                seq,
-                samples,
-                arrived: now,
-            })
-            .is_err()
-        {
-            state.metrics.late.fetch_add(1, Relaxed);
+        for (index, chunk) in pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
+            if state
+                .tx
+                .try_send(Packet {
+                    id: p.id,
+                    seq: base + index as u32,
+                    samples: decode_pcm(chunk),
+                    arrived: now,
+                })
+                .is_err()
+            {
+                state.metrics.late.fetch_add(1, Relaxed);
+            }
         }
         if now.saturating_duration_since(p.ack) >= Duration::from_millis(100) {
             let mut reply = b"KMF2".to_vec();
@@ -800,7 +825,7 @@ impl Lan {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let peers = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::sync_channel(256);
         let (s, c, m) = (stop.clone(), peers.clone(), output.metrics.clone());
         let sources: Sources = Arc::new(Mutex::new(BTreeMap::new()));
         let registry = sources.clone();
@@ -1054,8 +1079,8 @@ mod tests {
         use std::hint::black_box;
         let c = cipher(&[19; 32]);
         let challenge = [21; 8];
-        let payload = [7u8; FRAME * 2];
-        let wire: [u8; FRAME * 2 + 16] = encrypt(&c, &challenge, 0, &payload).try_into().unwrap();
+        let payload = [7u8; 288];
+        let wire: [u8; 304] = encrypt(&c, &challenge, 0, &payload).try_into().unwrap();
         let mut times = Vec::new();
         for _ in 0..5 {
             let now = Instant::now();
@@ -1069,21 +1094,25 @@ mod tests {
             let start = Instant::now();
             for seq in 0..100_000u32 {
                 let mut encrypted = *black_box(&wire);
-                let samples = decode_udp(&c, &challenge, 0, &mut encrypted).unwrap();
-                assert!(peer.accept(Packet {
-                    id: 1,
-                    seq,
-                    samples,
-                    arrived: now + Duration::from_millis(seq as u64 * 5)
-                }));
-                let mut frame = [0.; FRAME];
-                black_box(peer.tick(&mut frame));
-                black_box(frame);
+                let pcm = decode_udp(&c, &challenge, 0, &mut encrypted).unwrap();
+                for (index, chunk) in pcm.as_chunks::<{ FRAME * 2 }>().0.iter().enumerate() {
+                    assert!(peer.accept(Packet {
+                        id: 1,
+                        seq: seq * 3 + index as u32,
+                        samples: decode_pcm(chunk),
+                        arrived: now + Duration::from_millis(seq as u64 * 3)
+                    }));
+                }
+                for _ in 0..3 {
+                    let mut frame = [0.; FRAME];
+                    black_box(peer.tick(&mut frame));
+                    black_box(frame);
+                }
             }
             times.push(start.elapsed().as_nanos() / 100_000);
         }
         times.sort_unstable();
-        println!("LAN_PACKET_NS_MEDIAN={} samples={:?}", times[2], times);
+        println!("LAN_3MS_PACKET_NS_MEDIAN={} samples={:?}", times[2], times);
     }
 
     #[test]
@@ -1093,7 +1122,7 @@ mod tests {
         socket
             .set_read_timeout(Some(Duration::from_millis(25)))
             .unwrap();
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (tx, rx) = mpsc::sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
         let key = [13; 32];
@@ -1164,29 +1193,35 @@ mod tests {
         assert_eq!(active.load(Relaxed), 4);
         let (fifth, ch) = connect(5);
         assert!(!auth(&fifth, &ch, true));
-        for (client, ch) in &clients {
+        for (index, (client, ch)) in clients.iter().enumerate() {
+            let size = if index % 2 == 0 { 288 } else { 480 };
             let mut msg = b"KMD2".to_vec();
             msg.extend(ch);
             msg.extend(0u32.to_be_bytes());
-            msg.extend(encrypt(&c, ch, 0, &[7; FRAME * 2]));
+            msg.extend(encrypt(&c, ch, 0, &vec![7; size]));
             client.send(&msg).unwrap();
             client.send(&msg).unwrap();
             let mut corrupt = b"KMD2".to_vec();
             corrupt.extend(ch);
             corrupt.extend(1u32.to_be_bytes());
-            let mut tag = encrypt(&c, ch, 1, &[9; FRAME * 2]);
+            let mut tag = encrypt(&c, ch, 1, &vec![9; size]);
             tag[0] ^= 1;
             corrupt.extend(tag);
             client.send(&corrupt).unwrap();
         }
         let mut ids = std::collections::BTreeSet::new();
-        for _ in 0..4 {
+        let mut counts = BTreeMap::new();
+        for _ in 0..16 {
             let p = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert_eq!(p.seq, 0);
+            let next = counts.entry(p.id).or_insert(0);
+            assert_eq!(p.seq, *next);
+            *next += 1;
             assert_eq!(p.samples, [1799; FRAME]);
             ids.insert(p.id);
         }
         assert_eq!(ids.len(), 4);
+        assert_eq!(counts.values().filter(|n| **n == 3).count(), 2);
+        assert_eq!(counts.values().filter(|n| **n == 5).count(), 2);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
     #[test]
@@ -1201,16 +1236,19 @@ mod tests {
         };
         let mut peer = Peer::new(&p(0));
         peer.set_low_latency(true);
-        assert!(peer.accept(p(0)));
-        assert!(peer.accept(p(1)));
+        for seq in 0..FAST_MIN as u32 {
+            assert!(peer.accept(p(seq)));
+        }
         let mut frame = [0.; FRAME];
         assert_eq!(peer.tick(&mut frame), Some(true));
         assert_eq!(frame[0], -1. / 32.);
         assert_eq!(peer.tick(&mut frame), Some(true));
         assert_eq!(frame, pcm.map(|v| v as f32 / 32768.));
+        for _ in 2..FAST_MIN {
+            assert_eq!(peer.tick(&mut frame), Some(true));
+        }
         assert_eq!(peer.tick(&mut frame), Some(false));
         assert_eq!(frame[0], 32767. / 32768.);
-        assert_eq!(frame[64], 0.);
         assert_eq!(frame[FRAME - 1], 0.);
     }
     #[test]
@@ -1232,20 +1270,20 @@ mod tests {
             arrived: Instant::now(),
         };
         let mut p = Peer::new(&mk(0));
-        for seq in 0..100 {
+        for seq in 0..500 {
             assert!(p.accept(mk(seq)));
-            assert!(p.packets.len() <= 28);
+            assert!(p.packets.len() <= MAX_BACKLOG);
         }
-        assert_eq!(p.packets.back().unwrap().0, 99);
-        assert!(p.packets.front().unwrap().0 >= 72);
-        assert!(p.evicted >= 72);
+        assert_eq!(p.packets.back().unwrap().0, 499);
+        assert!(p.packets.front().unwrap().0 >= 360);
+        assert!(p.evicted >= 360);
         let mut a = [0.; FRAME];
         assert_eq!(p.tick(&mut a), Some(true));
-        assert!(p.next >= 73);
+        assert!(p.next >= 361);
         assert!(!p.accept(mk(1)));
     }
     #[test]
-    fn low_latency_keeps_at_most_eight_queued_blocks() {
+    fn low_latency_keeps_at_most_forty_ms_queued() {
         let now = Instant::now();
         let mk = |seq| Packet {
             id: 1,
@@ -1257,12 +1295,12 @@ mod tests {
         p.set_low_latency(true);
         for i in 0..100 {
             assert!(p.accept(mk(i)));
-            assert!(p.packets.len() <= 8);
-            assert!(p.target <= 4);
+            assert!(p.packets.len() <= FAST_MAX + 20);
+            assert!(p.target <= FAST_MAX);
         }
         let mut a = [0.; FRAME];
         assert_eq!(p.tick(&mut a), Some(true));
-        assert!(p.packets.len() <= 7);
+        assert!(p.packets.len() < FAST_MAX + 20);
     }
     #[test]
     fn jitter_recovers_after_transient_stall() {
@@ -1278,11 +1316,11 @@ mod tests {
         assert!(p.accept(mk(1, 100)));
         assert!(p.target >= 10);
         let mut a = [0.; FRAME];
-        for i in 2..1700u32 {
-            p.accept(mk(i, 100 + i as u64 * 5));
+        for i in 2..8500u32 {
+            p.accept(mk(i, 100 + i as u64));
             p.tick(&mut a);
         }
-        assert!(p.target <= 5, "target={}", p.target);
+        assert!(p.target <= 10, "target={}", p.target);
     }
     #[test]
     fn jitter_rejects_replay() {

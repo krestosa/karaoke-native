@@ -111,10 +111,12 @@ final class MicSender implements Runnable {
             if(min<=0)throw new IllegalStateException("PCM 48 kHz no compatible");
             AudioManager manager=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
             boolean raw="true".equals(manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED));
-            record=new AudioRecord.Builder()
+            AudioRecord.Builder builder=new AudioRecord.Builder()
                 .setAudioSource(raw?MediaRecorder.AudioSource.UNPROCESSED:MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
-                .setBufferSizeInBytes(min).build();
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build());
+            int requested=288;
+            try {record=builder.setBufferSizeInBytes(requested).build();}
+            catch(UnsupportedOperationException|IllegalArgumentException e){requested=min;record=builder.setBufferSizeInBytes(min).build();}
             if(record.getState()!=AudioRecord.STATE_INITIALIZED)throw new IllegalStateException("Micrófono no disponible");
             int buffer=record.getBufferSizeInFrames();
             active=record;record.startRecording();
@@ -122,7 +124,7 @@ final class MicSender implements Runnable {
             lastAck=SystemClock.elapsedRealtime();udp.setSoTimeout(250);
             ackThread=new Thread(()->acks(udp,challenge),"Karaoke UDP ack");ackThread.start();
             Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
-            short[] frame=new short[240];byte[] plain=new byte[480];
+            short[] frame=new short[144];byte[] plain=new byte[frame.length*2];
             ByteBuffer pcm=ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN);
             byte[] data=new byte[16+plain.length+16],nonce=new byte[12];
             ByteBuffer header=ByteBuffer.wrap(data);
@@ -130,6 +132,8 @@ final class MicSender implements Runnable {
             ByteBuffer nonceBuffer=ByteBuffer.wrap(nonce);nonceBuffer.put(challenge);
             DatagramPacket packet=new DatagramPacket(data,data.length);
             int seq=0;long lastUI=0;double energy=0;long count=0;
+            AudioTimestamp stamp=new AudioTimestamp();
+            long readFrames=0;long ageMin=Long.MAX_VALUE,ageMax=0,ageSum=0,ageCount=0;
             while(!stop&&seq<0x7ffffffe){
                 int offset=0;
                 while(offset<frame.length&&!stop){
@@ -137,6 +141,11 @@ final class MicSender implements Runnable {
                     if(n<0)throw new IllegalStateException("Error de captura "+n);offset+=n;
                 }
                 if(stop)break;
+                readFrames+=frame.length;
+                if(seq%16==0 && record.getTimestamp(stamp,AudioTimestamp.TIMEBASE_MONOTONIC)==AudioRecord.SUCCESS){
+                    long age=System.nanoTime()-stamp.nanoTime-(readFrames-stamp.framePosition)*1000000000L/48000;
+                    if(age>=0&&age<1000000000L){ageMin=Math.min(ageMin,age);ageMax=Math.max(ageMax,age);ageSum+=age;ageCount++;}
+                }
                 pcm.clear();for(short v:frame){pcm.putShort(v);double x=v/32768.0;energy+=x*x;count++;}
                 nonceBuffer.putInt(8,seq);
                 header.putInt(12,seq);
@@ -148,7 +157,7 @@ final class MicSender implements Runnable {
                 if(now-lastAck>5000)throw new IllegalStateException("Sin confirmación de la PC");
                 if(now-lastUI>=1000){
                     int level=(int)Math.max(0,Math.min(100,(20*Math.log10(Math.max(0.000001,Math.sqrt(energy/Math.max(1,count))))+60)*100/60));
-                    String status=(acknowledged>=0?"En directo":"Conectando…")+" | UDP | PCM 48 kHz | búfer Android "+String.format(java.util.Locale.US,"%.1f",buffer/48.0)+" ms | RTT "+String.format(java.util.Locale.US,"%.1f",rtt)+" ms | enviados "+seq+" | Wi-Fi LL "+(lowLatencyWifi?"activo":"no disponible");
+                    String status=(acknowledged>=0?"En directo":"Conectando…")+" | UDP | PCM 48 kHz | buffer Android "+String.format(java.util.Locale.US,"%.1f",buffer/48.0)+" ms | RTT "+String.format(java.util.Locale.US,"%.1f",rtt)+" ms | enviados "+seq+" | Wi-Fi LL "+(lowLatencyWifi?"activo":"no disponible")+" | paquete 3 ms | solicitud "+requested/96.0+" ms"+(ageCount==0?" | captura sin timestamp":String.format(java.util.Locale.US," | edad captura estimada %.2f/%.2f/%.2f ms (min/media/max)",ageMin/1e6,ageSum/(ageCount*1e6),ageMax/1e6));
                     android.util.Log.i("KaraokeMic",status);listener.update(status,level);
                     energy=0;count=0;lastUI=now;
                 }
