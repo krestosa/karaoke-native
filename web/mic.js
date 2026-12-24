@@ -31,23 +31,26 @@ async function start(){
   if(!window.AudioContext||!window.AudioWorkletNode||!window.Worker){hint.textContent='Este navegador no admite captura de audio moderna.';return;}
   const id=++gen;active=true;button.textContent='Cancelar';button.dataset.active='true';status.textContent='Conectando…';
   try{
-    ctx=new AudioContext({sampleRate:48000,latencyHint:'interactive'});await ctx.resume();if(id!==gen)return;
+    // No local speaker playback: avoid scheduling capture on the physical output sink.
+    try{ctx=new AudioContext({sampleRate:48000,latencyHint:0.005,sinkId:{type:'none'}});}
+    catch{ctx=new AudioContext({sampleRate:48000,latencyHint:'interactive'});}
+    await ctx.resume();if(id!==gen)return;
     const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     if(id!==gen){input.getTracks().forEach(t=>t.stop());return;}stream=input;
     await authorize();if(id!==gen)return;
-    await ctx.audioWorklet.addModule('./worklet.js?v=082');if(id!==gen)return;
+    await ctx.audioWorklet.addModule('./worklet.js?v=090');if(id!==gen)return;
     source=ctx.createMediaStreamSource(stream);node=new AudioWorkletNode(ctx,'karaoke-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});
     muted=ctx.createGain();muted.gain.value=0;
     const channel=new MessageChannel();
     node.port.postMessage({type:'transport',port:channel.port1},[channel.port1]);
-    worker=new Worker('./transport.js?v=082');
+    worker=new Worker('./transport.js?v=090');
     const current=worker;
     current.onerror=()=>{if(id===gen)reset('No se pudo iniciar el transporte de audio.');};
     current.onmessage=({data})=>{
       if(id!==gen)return;
       if(data.type==='ready'){
         source.connect(node);node.connect(muted);muted.connect(ctx.destination);
-        status.textContent='En directo';button.textContent='Detener micrófono';hint.textContent='Transmitiendo a la PC. Mantené esta página abierta.';
+        status.textContent='En directo';button.textContent='Detener micrófono';hint.textContent='Transmitiendo a la PC. '+(typeof ctx.sinkId==='object'?'Salida local silenciosa. ':'')+'Mantené esta página abierta.';
       }else if(data.type==='meter'){const d=data.db;level.style.width=((d+60)/60*100).toFixed(1)+'%';db.textContent=d.toFixed(0)+' dB';}
       else if(data.type==='stats')stats.textContent=data.text;
       else if(data.type==='error')reset(data.message);

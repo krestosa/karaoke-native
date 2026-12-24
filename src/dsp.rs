@@ -94,7 +94,11 @@ impl Denoiser {
             let wet = self.wet[i] / 32767.0;
             // Preserve music and sustained notes at low/medium strengths; strong voice gating only near maximum.
             let gate_strength = ((self.blend - 0.5) * 2.0).clamp(0.0, 1.0);
-            let gate = attenuation.max(0.012).powf(gate_strength);
+            let gate = if gate_strength == 0.0 {
+                1.0
+            } else {
+                attenuation.max(0.012).powf(gate_strength)
+            };
             let sample = (dry + (wet - dry) * self.blend) * gate;
             emit(
                 dry,
@@ -111,9 +115,69 @@ impl Denoiser {
     }
 }
 
+// The zero-strength monitor is sample-direct. The model runs in the background
+// so switching to the neural filter does not start from uninitialized state.
+// Changes latch at frame boundaries; enabling RNNoise changes the timeline.
+pub struct LiveDsp {
+    neural: Denoiser,
+    position: usize,
+    strength: f32,
+}
+impl LiveDsp {
+    pub fn new() -> Self {
+        Self {
+            neural: Denoiser::new(),
+            position: 0,
+            strength: 0.0,
+        }
+    }
+    pub fn push(&mut self, s: f32, strength: f32, mut emit: impl FnMut(f32, f32)) -> usize {
+        if self.position == 0 {
+            self.strength = strength.clamp(0.0, 1.0);
+        }
+        let direct = self.strength == 0.0;
+        let mut produced = 0;
+        if direct {
+            let s = s.clamp(-1.0, 1.0);
+            emit(s, s);
+            produced = 1;
+        }
+        self.neural.push(s, self.strength, |raw, filtered| {
+            if !direct {
+                emit(raw, filtered);
+                produced += 1;
+            }
+        });
+        self.position = (self.position + 1) % FRAME;
+        produced
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_monitor_emits_current_sample_without_frame_delay() {
+        let mut dsp = LiveDsp::new();
+        for i in 0..FRAME * 3 {
+            let s = if i % 2 == 0 { 0.125 } else { -0.25 };
+            let mut calls = 0;
+            assert_eq!(
+                dsp.push(s, 0.0, |a, b| {
+                    assert_eq!(a, s);
+                    assert_eq!(b, s);
+                    calls += 1;
+                }),
+                1
+            );
+            assert_eq!(calls, 1);
+        }
+        let mut produced = 0;
+        for _ in 0..FRAME {
+            produced += dsp.push(0.1, 1.0, |_, b| assert!(b.is_finite()));
+        }
+        assert_eq!(produced, FRAME);
+    }
     #[test]
     fn rates_preserve_duration_and_amplitude() {
         for rate in [16000, 44100, 48000, 96000] {

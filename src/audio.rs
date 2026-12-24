@@ -1,4 +1,4 @@
-use crate::dsp::{Denoiser, Resampler, FRAME, RATE};
+use crate::dsp::{LiveDsp, Resampler, FRAME, RATE};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -118,7 +118,7 @@ where
     let channels = c.channels as usize;
     let err = m.clone();
     let mut resampler = Resampler::new(c.sample_rate.0);
-    let mut denoiser = Denoiser::new();
+    let mut denoiser = LiveDsp::new();
     let mut power = 0.0f32;
     let mut raw_power = 0.0f32;
     let mut peak = 0.0f32;
@@ -137,7 +137,7 @@ where
                     0.0
                 };
                 resampler.push(s, |sample| {
-                    if denoiser.push(sample, noise, |raw, v| {
+                    processed += denoiser.push(sample, noise, |raw, v| {
                         raw_power += raw * raw;
                         if p.push(v).is_err() {
                             dropped += 1;
@@ -156,9 +156,7 @@ where
                             peak = 0.0;
                             count = 0;
                         }
-                    }) {
-                        processed += FRAME as u64;
-                    }
+                    }) as u64;
                 });
             }
             m.frames.fetch_add((data.len() / channels) as u64, Relaxed);

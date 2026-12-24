@@ -3,6 +3,7 @@ mod audio;
 mod dsp;
 mod fluent;
 mod lan;
+mod wasapi;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use std::{
     collections::VecDeque,
@@ -267,7 +268,7 @@ impl App {
             input: 0,
             output: 0,
             gain: 0.2,
-            noise: 0.15,
+            noise: 0.0,
             raw: 0.0,
             filtered: 0.0,
             settings: false,
@@ -599,6 +600,11 @@ impl eframe::App for App {
                 });
                 ui.add_space(10.);
                 noise_control(ui, &mut self.noise, self.raw, self.filtered);
+                ui.small(if self.noise == 0.0 {
+                    "Directo · filtro desactivado, sin retardo DSP de bloque"
+                } else {
+                    "RNNoise activo · bloque de 10 ms + ventana del filtro"
+                });
                 if let Some(e) = &self.error {
                     ui.label(
                         RichText::new(e)
@@ -621,6 +627,13 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--period-test") {
+        if let Err(e) = wasapi::probe() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--web-test-server") {
         if let Err(e) = lan::browser_test_server() {
             eprintln!("{e}");
@@ -635,8 +648,13 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    if std::env::args().any(|a| a == "--audio-test") {
-        match audio::Monitor::start(None, None, 0.0, 1.0) {
+    if std::env::args().any(|a| a == "--audio-test" || a == "--audio-test-direct") {
+        let strength = if std::env::args().any(|a| a == "--audio-test-direct") {
+            0.0
+        } else {
+            1.0
+        };
+        match audio::Monitor::start(None, None, 0.0, strength) {
             Ok(mut m) => {
                 std::thread::sleep(Duration::from_millis(1000));
                 let frames = m.metrics.frames.load(Relaxed);
@@ -646,7 +664,7 @@ fn main() -> eframe::Result<()> {
                 while m.history.pop().is_some() {
                     bars += 1;
                 }
-                println!("frames={frames} processed={processed} visual_bars={bars} errors={errors} underruns={} dropped={}",m.metrics.underruns.load(Relaxed),m.metrics.dropped.load(Relaxed));
+                println!("strength={strength} frames={frames} processed={processed} visual_bars={bars} errors={errors} underruns={} dropped={} queue_ms={}",m.metrics.underruns.load(Relaxed),m.metrics.dropped.load(Relaxed),m.metrics.output_queue.load(Relaxed)*1000/48000);
                 if frames == 0 || processed == 0 || bars == 0 || errors > 0 {
                     std::process::exit(1);
                 }
@@ -662,8 +680,8 @@ fn main() -> eframe::Result<()> {
         "Karaoke",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([460., 400.])
-                .with_min_inner_size([420., 390.])
+                .with_inner_size([460., 420.])
+                .with_min_inner_size([420., 410.])
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_maximize_button(false)

@@ -1,4 +1,4 @@
-# Karaoke Native 0.8
+# Karaoke Native 0.9
 
 Monitor de micrófonos portátil para Windows 11 x64. Un único Karaoke.exe, Rust/egui, WASAPI, RNNoise integrado, Mica real mediante DWM y ventana flotante para DeskPilot. La interfaz de escritorio recrea geometría y estados de controles WinUI 3; no requiere Windows App SDK, WebView, ni runtimes de terceros.
 
@@ -29,8 +29,14 @@ cargo fmt --check
 cargo test --release --locked -- --nocapture
 cargo build --release --locked
 target/release/karaoke-native.exe --audio-test
+target/release/karaoke-native.exe --audio-test-direct
+target/release/karaoke-native.exe --period-test
 target/release/karaoke-native.exe --lan-test
 node tests/browser-smoke.mjs target/release/karaoke-native.exe <ruta Chromium>
 node tests/phone-smoke.mjs target/release/karaoke-native.exe <ruta adb.exe> (teléfono conectado, Brave visible; usa salida silenciada y detiene la captura al terminar)
 
 El test del navegador visita GitHub Pages realmente, concede permisos ordinarios en un perfil aislado, usa audio sintético y verifica recepción de PCM en Rust y cierre. No ignora errores de certificado. Pruebas de cuatro clientes sintéticos, clave incorrecta, quinto cliente rechazado, manipulación de paquetes y cierre. El audio de prueba va a salida silenciada. Se verificó captura y conexión en Moto G84 5G con Brave mediante ADB. En la prueba 0.8 se recibieron 1089 bloques, se procesaron 1077 y quedaron 12 en cola; 2 bloques ausentes, 0 tardíos, 0 underruns de salida. RTT observado 9 ms; separación máxima entre llegadas 106 ms. La cola adaptativa conserva ráfagas de hasta 120 ms de objetivo y tiene límite absoluto de 160 ms. Estos valores no representan latencia acústica total; no se ha medido latencia acústica ni se ha evaluado subjetivamente el canto. No se probó iOS.
+
+## Límites de latencia medidos (0.9)
+
+IAudioClient3::GetSharedModeEnginePeriod: entrada y salida predeterminadas a 48 kHz, mínimo compartido 480 frames = 10 ms en ambos dispositivos. No se modificó el modo compartido ni se instaló un driver. Esto impide garantizar 1 ms de extremo a extremo. El modo directo no añade un bloque de retardo DSP; no elimina el período del controlador ni las colas de transporte. AudioWorklet solicita un sink silencioso con latencyHint de 5 ms, con fallback al contexto interactivo. En una prueba física con Brave en Moto G84: 1049 bloques recibidos, 1043 reproducidos y el resto en cola al finalizar, 0 faltantes, 0 tardíos, 0 underruns, 0 descartes de salida, RTT observado 17 ms, separación máxima entre llegadas 45 ms, cola LAN 50 ms y de salida 16 ms. Una variante experimental de captura directa de pista obtuvo 103 ms de separación máxima y 14 descartes; se revirtió. Las métricas de colas y RTT no equivalen a latencia acústica total. Rust/WASM no modificaría los períodos del controlador ni del navegador.

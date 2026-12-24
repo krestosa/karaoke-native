@@ -1,6 +1,6 @@
 use crate::{
     audio::{Metrics, RemoteOutput},
-    dsp::{Denoiser, Resampler, FRAME},
+    dsp::{LiveDsp, Resampler, FRAME},
 };
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use rand::{rngs::OsRng, RngCore};
@@ -92,7 +92,7 @@ struct Peer {
     started: bool,
     packets: BTreeMap<u32, Vec<i16>>,
     resample: Resampler,
-    denoise: Denoiser,
+    denoise: LiveDsp,
     misses: u8,
     last_sample: f32,
     discontinuity: bool,
@@ -110,7 +110,7 @@ impl Peer {
             started: false,
             packets: BTreeMap::new(),
             resample: Resampler::new(p.rate),
-            denoise: Denoiser::new(),
+            denoise: LiveDsp::new(),
             misses: 0,
             last_sample: 0.0,
             discontinuity: true,

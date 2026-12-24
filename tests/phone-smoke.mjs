@@ -21,8 +21,8 @@ let out='',err='',server,active=false;
 async function until(fn,ms=10000){const end=Date.now()+ms;while(Date.now()<end){const x=fn();if(x)return x;await sleep(100);}throw Error('Timed out');}
 try{
   server=spawn(exe,['--web-test-server'],{windowsHide:true,stdio:['pipe','pipe','pipe']});server.stdout.on('data',b=>out+=b);server.stderr.on('data',b=>err+=b);
-  const line=await until(()=>out.match(/URL=(https:\/\/\S+)/));
-  const url=new URL(line[1]);url.searchParams.set('v','082');
+  const line=await until(()=>{if(server.exitCode!==null)throw Error('Test server exited: '+err);return out.match(/URL=(https:\/\/\S+)/);});
+  const url=new URL(line[1]);url.searchParams.set('v','090');
   sh("am start -a android.intent.action.VIEW -d '"+url.href+"' -p com.brave.browser");
   await sleep(1300);
   let xml=ui();const start=node(xml,'Activar micrófono');
@@ -34,14 +34,14 @@ try{
     if(xml.includes('text="En directo"'))break;
     if(xml.includes('krestosa.github.io wants to use your microphone')||xml.includes('krestosa.github.io wants to access other devices on your local network')){
       const allow=node(xml,'Allow');if(allow)sh('input','tap',...allow.map(String));
-    }else if(xml.includes('text="Activar micrófono"')&&xml.includes('Permití acceso a la red local')){
+    }else if(xml.includes('text="Activar micrófono"')&&/Permití (?:el )?acceso a la red local/.test(xml)){
       const retry=node(xml,'Activar micrófono');if(retry)sh('input','tap',...retry.map(String));
     }
   }
-  assert(xml.includes('text="En directo"'),'Browser did not enter live state');
+  assert(xml.includes('text="En directo"'),'Browser did not enter live state: '+(xml.match(/text="((?:Permití|Error|La PC|No se pudo|Conexión|Permiso)[^"]+)"/)||[])[1]);
   await sleep(6000);xml=ui();
   assert(xml.includes('text="En directo"'),'Phone disconnected');
-  const observed=stats(xml);assert(observed,'No updated link diagnostics');console.log('Phone '+observed);
+  const observed=stats(xml);assert(observed,'No updated link diagnostics');console.log('Phone '+observed);console.log((xml.match(/text="(Transmitiendo a la PC\.[^"]*)"/)||[])[1]||'Capture route unavailable');
   server.stdin.write('\n');await until(()=>out.includes('PEERS='));
   const result=out.match(/PEERS=\d+ FRAMES=\d+ FILTERED=[\d.eE+-]+ ERRORS=\d+ RECEIVED=\d+ MISSING=\d+ LATE=\d+ UNDERRUNS=\d+ DROPPED=\d+ JITTER_MS=\d+ OUTPUT_MS=\d+ PLAYED=\d+ GAP_MAX_MS=\d+/);
   assert(result,'Missing server counters');console.log(result[0]);
