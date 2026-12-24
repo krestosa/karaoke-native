@@ -1,0 +1,16 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.karaoke.mic'
+    compileSdk 35
+    compileSdkExtension 15
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId 'com.karaoke.mic'
+        minSdk 21
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+dependencies { implementation 'com.google.android.material:material:1.13.0' }
