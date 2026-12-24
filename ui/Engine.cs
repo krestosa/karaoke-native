@@ -11,7 +11,7 @@ internal sealed class Engine : IDisposable
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_snapshot(IntPtr p);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_pc(IntPtr p,int on);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_lan(IntPtr p,int on);
-    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_controls(IntPtr p,ulong id,float gain,float threshold);
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_controls(IntPtr p,ulong id,float gain);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern void karaoke_fast(IntPtr p,int on);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_devices(IntPtr p,int refresh);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_select(IntPtr p,nuint i,nuint o);
@@ -23,7 +23,7 @@ internal sealed class Engine : IDisposable
     public Snapshot Snapshot()=>Read<Snapshot>(karaoke_snapshot(handle));
     public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
     public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
-    public Result Set(Mic mic)=>Read<Result>(karaoke_controls(handle,mic.Id,mic.Gain,mic.Threshold));
+    public Result Set(Mic mic)=>Read<Result>(karaoke_controls(handle,mic.Id,mic.Gain));
     public void Fast(bool on)=>karaoke_fast(handle,on?1:0);
     public Devices Devices(bool refresh=false)=>Read<Devices>(karaoke_devices(handle,refresh?1:0));
     public Result Select(int input,int output)=>Read<Result>(karaoke_select(handle,(nuint)input,(nuint)output));
@@ -34,7 +34,7 @@ internal sealed class Result { public bool Ok{get;set;} public string? Error{get
 internal sealed class Mic
 {
     public ulong Id{get;set;} public string Name{get;set;}=""; public bool Active{get;set;}
-    public float Gain{get;set;} public float Threshold{get;set;}
+    public float Gain{get;set;}
     public float Raw{get;set;} public float Filtered{get;set;}
 }
 internal sealed class Snapshot

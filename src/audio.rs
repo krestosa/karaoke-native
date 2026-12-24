@@ -1,4 +1,4 @@
-use crate::dsp::{LiveDsp, Resampler, FRAME, RATE};
+use crate::dsp::{Resampler, FRAME, RATE};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -12,10 +12,6 @@ use std::sync::{
 #[derive(Default)]
 pub struct Metrics {
     pub gain: AtomicU32,
-    pub threshold: AtomicU32,
-    pub gate_input: AtomicU32,
-    pub gate_output: AtomicU32,
-    pub gate_open: AtomicU32,
     pub raw_rms: AtomicU32,
     pub filtered_rms: AtomicU32,
     pub frames: AtomicU64,
@@ -75,7 +71,6 @@ impl Monitor {
         input: Option<&Device>,
         output: Option<&Device>,
         gain: f32,
-        threshold: f32,
     ) -> Result<Self, String> {
         let host = cpal::default_host();
         let i = input
@@ -93,7 +88,6 @@ impl Monitor {
         let (visual, history) = HeapRb::<f32>::new(512).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
-        m.threshold.store(threshold.to_bits(), Relaxed);
         let input = match ic.sample_format() {
             SampleFormat::F32 => capture::<f32>(&i, &ic.config(), producer, visual, m.clone()),
             SampleFormat::I16 => capture::<i16>(&i, &ic.config(), producer, visual, m.clone()),
@@ -140,9 +134,7 @@ where
     let channels = c.channels as usize;
     let err = m.clone();
     let mut resampler = Resampler::new(c.sample_rate.0);
-    let mut denoiser = LiveDsp::new();
     let mut power = 0.0f32;
-    let mut raw_power = 0.0f32;
     let mut peak = 0.0f32;
     let mut count = 0usize;
     d.build_input_stream(
@@ -150,7 +142,6 @@ where
         move |data: &[T], _| {
             let mut dropped = 0u64;
             let mut processed = 0u64;
-            let threshold = f32::from_bits(m.threshold.load(Relaxed));
             for frame in data.chunks_exact(channels) {
                 let s = frame.iter().map(|v| f32::from_sample(*v)).sum::<f32>() / channels as f32;
                 let s = if s.is_finite() {
@@ -159,8 +150,9 @@ where
                     0.0
                 };
                 resampler.push(s, |sample| {
-                    processed += denoiser.gated(sample, threshold, |raw, v| {
-                        raw_power += raw * raw;
+                    processed += 1;
+                    let v = sample;
+                    {
                         if p.push(v).is_err() {
                             dropped += 1;
                         }
@@ -169,22 +161,16 @@ where
                         count += 1;
                         if count == 2 * FRAME {
                             let rms = (power / count as f32).sqrt();
-                            m.raw_rms
-                                .store((raw_power / count as f32).sqrt().to_bits(), Relaxed);
+                            m.raw_rms.store(rms.to_bits(), Relaxed);
                             m.filtered_rms.store(rms.to_bits(), Relaxed);
-                            raw_power = 0.0;
                             let _ = visual.push((rms * 0.7 + peak * 0.3).clamp(0.0, 1.0));
                             power = 0.0;
                             peak = 0.0;
                             count = 0;
                         }
-                    }) as u64;
+                    }
                 });
             }
-            let (a, b, open) = denoiser.gate_levels();
-            m.gate_input.store(a.to_bits(), Relaxed);
-            m.gate_output.store(b.to_bits(), Relaxed);
-            m.gate_open.store(open as u32, Relaxed);
             m.frames.fetch_add((data.len() / channels) as u64, Relaxed);
             m.processed.fetch_add(processed, Relaxed);
             m.dropped.fetch_add(dropped, Relaxed);
@@ -200,14 +186,14 @@ where
 // Shared WASAPI needs one callback of ready audio plus a small clock margin.
 // Keep LAN buffering independent from the local monitor.
 fn local_target(quantum: usize) -> usize {
-    quantum + (quantum / 4).max(4)
+    quantum + (quantum / 10).max(4)
 }
 
 #[cfg(test)]
 #[test]
 fn local_queue_target_is_one_period_plus_margin() {
-    assert_eq!(local_target(480), 600);
-    assert_eq!(local_target(48), 60);
+    assert_eq!(local_target(480), 528);
+    assert_eq!(local_target(48), 52);
     assert_eq!(local_target(1), 5);
 }
 fn render<T: SizedSample + FromSample<f32>>(
@@ -342,11 +328,7 @@ pub struct RemoteOutput {
     pub rate: u32,
 }
 impl RemoteOutput {
-    pub fn start(
-        output: Option<&Device>,
-        gain: f32,
-        threshold: f32,
-    ) -> Result<(Self, HeapProducer<f32>), String> {
+    pub fn start(output: Option<&Device>, gain: f32) -> Result<(Self, HeapProducer<f32>), String> {
         let host = cpal::default_host();
         let o = output
             .cloned()
@@ -357,7 +339,6 @@ impl RemoteOutput {
         let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
-        m.threshold.store(threshold.to_bits(), Relaxed);
         let output = match oc.sample_format() {
             SampleFormat::F32 => {
                 render::<f32>(&o, &oc.config(), consumer, m.clone(), RATE, or, true)

@@ -4,7 +4,6 @@ mod audio;
 mod dsp;
 #[allow(dead_code)]
 mod lan;
-use audio::Metrics;
 use serde_json::{json, Value};
 use std::{ffi::CString, os::raw::c_char, sync::atomic::Ordering::Relaxed};
 
@@ -16,7 +15,6 @@ pub struct Engine {
     input: usize,
     output: usize,
     gain: f32,
-    threshold: f32,
     fast: bool,
 }
 impl Engine {
@@ -29,7 +27,6 @@ impl Engine {
             input: 0,
             output: 0,
             gain: 0.2,
-            threshold: 0.,
             fast: false,
         }
     }
@@ -41,7 +38,6 @@ impl Engine {
             self.input.checked_sub(1).and_then(|n| self.inputs.get(n)),
             self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
             self.gain,
-            amplitude(self.threshold),
         )?;
         self.monitor = Some(monitor);
         Ok(())
@@ -53,7 +49,6 @@ impl Engine {
         let l = lan::Lan::start(
             self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
             1.,
-            0.,
         )?;
         l.output.metrics.independent_sources.store(1, Relaxed);
         l.output
@@ -93,14 +88,14 @@ impl Engine {
     }
     fn snapshot(&mut self) -> Value {
         let mut sources = vec![
-            json!({"id":0,"name":"Micrófono PC","active":self.monitor.is_some(),"gain":self.gain,"threshold":self.threshold,"raw":self.monitor.as_ref().map_or(0.,|m|level(&m.metrics,true)),"filtered":self.monitor.as_ref().map_or(0.,|m|level(&m.metrics,false))}),
+            json!({"id":0,"name":"Micrófono PC","active":self.monitor.is_some(),"gain":self.gain,"raw":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.raw_rms.load(Relaxed))),"filtered":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.filtered_rms.load(Relaxed)))}),
         ];
         let mut metrics = json!({});
         if let Some(l) = &self.lan {
             if let Ok(map) = l.sources.lock() {
                 for (id, s) in map.iter() {
                     let m = &s.metrics;
-                    sources.push(json!({"id":id,"name":format!("Wi-Fi {id}"),"active":true,"gain":f32::from_bits(m.gain.load(Relaxed)),"threshold":normalized(f32::from_bits(m.threshold.load(Relaxed))),"raw":level(m,true),"filtered":level(m,false)}));
+                    sources.push(json!({"id":id,"name":format!("Wi-Fi {id}"),"active":true,"gain":f32::from_bits(m.gain.load(Relaxed)),"raw":f32::from_bits(m.raw_rms.load(Relaxed)),"filtered":f32::from_bits(m.filtered_rms.load(Relaxed))}));
                 }
             }
             let m = &l.output.metrics;
@@ -113,54 +108,24 @@ impl Engine {
         }
         json!({"sources":sources,"pc":self.monitor.is_some(),"lan":self.lan.is_some(),"metrics":metrics,"error":self.monitor.as_ref().is_some_and(|m|m.metrics.errors.load(Relaxed)>0)||self.lan.as_ref().is_some_and(|l|l.output.metrics.errors.load(Relaxed)>0)})
     }
-    fn controls(&mut self, id: u64, gain: f32, threshold: f32) -> Result<(), String> {
-        if ![gain, threshold]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0. && *v <= 1.)
-        {
+    fn controls(&mut self, id: u64, gain: f32) -> Result<(), String> {
+        if !gain.is_finite() || !(0.0..=1.0).contains(&gain) {
             return Err("Ajuste fuera de rango".into());
         }
         if id == 0 {
             self.gain = gain;
-            self.threshold = threshold;
             if let Some(m) = &self.monitor {
-                update(&m.metrics, gain, threshold);
+                m.metrics.set_gain(gain);
             }
             return Ok(());
         }
         let l = self.lan.as_ref().ok_or("Wi-Fi inactivo")?;
         let map = l.sources.lock().map_err(|_| "Mezclador no disponible")?;
         let s = map.get(&id).ok_or("Micrófono desconectado")?;
-        update(&s.metrics, gain, threshold);
+        s.metrics.set_gain(gain);
         s.customized.store(true, Relaxed);
         Ok(())
     }
-}
-fn level(m: &Metrics, raw: bool) -> f32 {
-    f32::from_bits(if raw {
-        m.gate_input.load(Relaxed)
-    } else {
-        m.gate_output.load(Relaxed)
-    })
-}
-// One slider: exact RMS gate threshold in dBFS.
-fn amplitude(v: f32) -> f32 {
-    if v <= 0. {
-        0.
-    } else {
-        10f32.powf((v * 60. - 60.) / 20.)
-    }
-}
-fn normalized(v: f32) -> f32 {
-    if v <= 0. {
-        0.
-    } else {
-        ((20. * v.log10() + 60.) / 60.).clamp(0., 1.)
-    }
-}
-fn update(m: &Metrics, g: f32, t: f32) {
-    m.set_gain(g);
-    m.threshold.store(amplitude(t).to_bits(), Relaxed);
 }
 fn string(v: Value) -> *mut c_char {
     CString::new(v.to_string()).unwrap().into_raw()
@@ -220,8 +185,8 @@ pub unsafe extern "C" fn karaoke_lan(p: *mut Engine, on: i32) -> *mut c_char {
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn karaoke_controls(p: *mut Engine, id: u64, g: f32, t: f32) -> *mut c_char {
-    result((&mut *p).controls(id, g, t))
+pub unsafe extern "C" fn karaoke_controls(p: *mut Engine, id: u64, g: f32) -> *mut c_char {
+    result((&mut *p).controls(id, g))
 }
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
@@ -280,21 +245,5 @@ pub unsafe extern "C" fn karaoke_qr(p: *mut Engine) -> *mut c_char {
         }
     } else {
         string(json!({"error":"Wi-Fi inactivo"}))
-    }
-}
-
-#[cfg(test)]
-mod controls_tests {
-    use super::*;
-    #[test]
-    fn single_noise_slider_is_monotonic_and_bypasses_at_zero() {
-        assert_eq!(amplitude(0.), 0.);
-        assert_eq!(amplitude(1.), 1.);
-        for i in 1..=60 {
-            let v = i as f32 / 60.;
-            let previous = (i - 1) as f32 / 60.;
-            assert!(amplitude(v) > amplitude(previous));
-            assert!((normalized(amplitude(v)) - v).abs() < 1e-6);
-        }
     }
 }

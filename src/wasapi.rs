@@ -17,6 +17,13 @@ pub fn probe() -> Result<(), String> {
             for (flow, label) in [(eRender, "output"), (eCapture, "input")] {
                 let d = e.GetDefaultAudioEndpoint(flow, eConsole)?;
                 let client: IAudioClient3 = d.Activate(CLSCTX_ALL, None)?;
+                let (mut default_device, mut minimum_device) = (0i64, 0i64);
+                client.GetDevicePeriod(Some(&mut default_device), Some(&mut minimum_device))?;
+                println!(
+                    "{label} exclusive_min_period_ms={:.4} shared_default_device_ms={:.4}",
+                    minimum_device as f64 / 10000.,
+                    default_device as f64 / 10000.
+                );
                 let fmt = client.GetMixFormat()?;
                 let rate = (*fmt).nSamplesPerSec;
                 let channels = (*fmt).nChannels;

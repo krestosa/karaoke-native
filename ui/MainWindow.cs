@@ -325,31 +325,27 @@ public sealed class MainWindow : Window
         foreach(var m in snapshot.Sources)if(cards.TryGetValue(m.Id,out var card))card.Update(m);
     }
     sealed class Card{
-        public Border Root{get;} readonly TextBlock state,volumeLabel,noiseLabel;
-        readonly ProgressBar raw,filtered;readonly Slider volume,noise;readonly Engine engine;Mic mic;
+        public Border Root{get;} readonly TextBlock state,volumeLabel;
+        readonly ProgressBar meter;readonly Slider volume;readonly Engine engine;Mic mic;
         public Card(Mic m,Engine e){
             mic=m;engine=e;var stack=new StackPanel{Width=175,Spacing=5};
             var title=new TextBlock{Text=m.Name,FontSize=15,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold};
             stack.Children.Add(title);state=Text("",11);stack.Children.Add(state);
-            volumeLabel=Text("",12);noiseLabel=Text("",12);
-            volume=MakeSlider(m.Gain);noise=MakeSlider(m.Threshold);noise.StepFrequency=1.0/60;
+            volumeLabel=Text("",12);volume=MakeSlider(m.Gain);
             stack.Children.Add(volumeLabel);stack.Children.Add(volume);
-            stack.Children.Add(noiseLabel);
-            raw=new ProgressBar{Minimum=0,Maximum=1,Height=4};filtered=new ProgressBar{Minimum=0,Maximum=1,Height=4};
-            if(Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush",out var muted)&&muted is Brush mutedBrush)raw.Foreground=mutedBrush;
-            stack.Children.Add(raw);stack.Children.Add(filtered);stack.Children.Add(noise);
-            AutomationProperties.SetName(volume,m.Name+" volumen");AutomationProperties.SetName(noise,m.Name+" cancelación");
-            AutomationProperties.SetName(raw,"Nivel de entrada");AutomationProperties.SetName(filtered,"Nivel filtrado");
-            ToolTipService.SetToolTip(noise,"Umbral de ruido RMS. A la izquierda: audio directo sin filtrado. Gris: entrada; acento: salida.");
-            volume.ValueChanged+=(_,_)=>Set();noise.ValueChanged+=(_,_)=>Set();Labels();Update(m);
+            meter=new ProgressBar{Minimum=0,Maximum=1,Height=4};
+            stack.Children.Add(meter);
+            AutomationProperties.SetName(volume,m.Name+" volumen");
+            AutomationProperties.SetName(meter,"Nivel de entrada");
+            volume.ValueChanged+=(_,_)=>Set();Labels();Update(m);
             Root=new Border{Padding=new Thickness(12),CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(1),Child=stack};
             if(Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush",out var bg)&&bg is Brush brush)Root.Background=brush;
             if(Application.Current.Resources.TryGetValue("CardStrokeColorDefaultBrush",out var br)&&br is Brush border)Root.BorderBrush=border;
         }
         static Slider MakeSlider(double value)=>new(){Minimum=0,Maximum=1,StepFrequency=.01,Value=value,IsThumbToolTipEnabled=false};
-        void Set(){mic.Gain=(float)volume.Value;mic.Threshold=(float)noise.Value;engine.Set(mic);Labels();}
-        void Labels(){volumeLabel.Text=$"Volumen  {volume.Value:P0}";noiseLabel.Text=noise.Value<=0?"Cancelación  Desactivada":$"Cancelación  {noise.Value*60-60:0} dBFS";}
+        void Set(){mic.Gain=(float)volume.Value;engine.Set(mic);Labels();}
+        void Labels(){volumeLabel.Text=$"Volumen  {volume.Value:P0}";}
         static double Level(float x)=>x<=.001?0:Math.Clamp((20*Math.Log10(x)+60)/60,0,1);
-        public void Update(Mic m){state.Text=m.Active?"Activo":"Inactivo";raw.Value=Level(m.Raw);filtered.Value=Level(m.Filtered);}
+        public void Update(Mic m){state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);}
     }
 }

@@ -14,6 +14,7 @@ internal sealed class Wave : Canvas
 {
     const double Period=.020, Edge=12;
     const int Capacity=512;
+    const int Ahead=2, Behind=8;
     readonly float[] history=new float[Capacity];
     readonly Queue<float> incoming=new(Capacity);
     readonly Stopwatch clock=Stopwatch.StartNew();
@@ -55,8 +56,8 @@ internal sealed class Wave : Canvas
             for(int i=0;i<count;i++)SetHeight(bars[i],bars[i].Properties.TryGetScalar("Level",out float level)==CompositionGetValueStatus.Succeeded?level:0);
             return;
         }
-        pitch=Math.Max(4.5,(width-2*Edge)/(Capacity-5));
-        count=Math.Min(Capacity,(int)Math.Ceiling((width-2*Edge)/pitch)+4);
+        pitch=Math.Max(4.5,(width-2*Edge)/(Capacity-Ahead-Behind-2));
+        count=Math.Min(Capacity,(int)Math.Ceiling((width-2*Edge)/pitch)+Ahead+Behind);
         phase?.StopAnimation("Phase");
         layer.Children.RemoveAll();bars.Clear();
         phase=compositor.CreatePropertySet();
@@ -67,15 +68,27 @@ internal sealed class Wave : Canvas
         for(int i=0;i<count;i++){
             var v=compositor.CreateSpriteVisual();
             v.Properties.InsertScalar("Level",0);
-            SetHeight(v,history[(head-Math.Max(0,i-2)+Capacity)%Capacity]);
+            SetHeight(v,history[(head-Math.Max(0,i-Ahead)+Capacity)%Capacity]);
             var expression=compositor.CreateExpressionAnimation("Vector3(right - pitch * Mod(index + timeline.Phase, count), bar.Y, 0)");
-            expression.SetScalarParameter("right",(float)(width-Edge+pitch*2));
+            expression.SetScalarParameter("right",(float)(width-Edge+pitch*Ahead));
             expression.SetScalarParameter("pitch",(float)pitch);
             expression.SetScalarParameter("index",i);
             expression.SetScalarParameter("count",count);
             expression.SetReferenceParameter("timeline",phase);
             expression.SetReferenceParameter("bar",v.Properties);
             v.StartAnimation("Offset",expression);
+            // Fade before either edge; never show a clipped or recycled bar.
+            var alpha=compositor.CreateExpressionAnimation("bar.Alpha * Min(1, Max(0, (right - pitch * Mod(index + timeline.Phase, count) - left) / fade)) * Min(1, Max(0, (end - (right - pitch * Mod(index + timeline.Phase, count)) - 2.2) / fade))");
+            alpha.SetScalarParameter("right",(float)(width-Edge+pitch*Ahead));
+            alpha.SetScalarParameter("pitch",(float)pitch);
+            alpha.SetScalarParameter("index",i);
+            alpha.SetScalarParameter("count",count);
+            alpha.SetScalarParameter("left",(float)Edge);
+            alpha.SetScalarParameter("end",(float)(width-Edge));
+            alpha.SetScalarParameter("fade",2.2f);
+            alpha.SetReferenceParameter("timeline",phase);
+            alpha.SetReferenceParameter("bar",v.Properties);
+            v.StartAnimation("Opacity",alpha);
             bars.Add(v);layer.Children.InsertAtTop(v);
         }
         var motion=compositor.CreateScalarKeyFrameAnimation();
@@ -91,7 +104,7 @@ internal sealed class Wave : Canvas
         v.Size=new Vector2(2.2f,h);
         v.Properties.InsertScalar("Y",(float)((height-h)/2));
         v.Brush=amp>.025?accentBrush:idleBrush;
-        v.Opacity=amp>.025?.95f:.32f;
+        v.Properties.InsertScalar("Alpha",amp>.025?.95f:.32f);
     }
     public void Feed(float[] values,int length,bool running,bool moving){
         active=running;

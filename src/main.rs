@@ -13,6 +13,16 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         }
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        for (label, d) in [
+            ("input", host.default_input_device()),
+            ("output", host.default_output_device()),
+        ] {
+            if let Some(d) = d {
+                println!("{label} device={}", d.name().unwrap_or_default());
+            }
+        }
         return;
     }
     if std::env::args().any(|a| a == "--web-test-server" || a == "--web-test-server-fast") {
@@ -31,22 +41,8 @@ fn main() {
         }
         return;
     }
-    if std::env::args().any(|a| {
-        a == "--audio-test"
-            || a == "--audio-test-direct"
-            || a == "--audio-test-gate"
-            || a == "--audio-test-fast"
-    }) {
-        let gate = std::env::args().any(|a| a == "--audio-test-gate");
-        let fast = std::env::args().any(|a| a == "--audio-test-fast");
-        let threshold = if gate {
-            1.
-        } else if fast {
-            0.007943282
-        } else {
-            0.
-        };
-        match audio::Monitor::start(None, None, 0., threshold) {
+    if std::env::args().any(|a| a == "--audio-test" || a == "--audio-test-direct") {
+        match audio::Monitor::start(None, None, 0.) {
             Ok(mut m) => {
                 // Exclude driver startup from steady-state counters.
                 std::thread::sleep(Duration::from_millis(1500));
@@ -85,18 +81,7 @@ fn main() {
                 while m.history.pop().is_some() {
                     bars += 1;
                 }
-                println!("threshold={threshold} frames={frames} processed={processed} visual_bars={bars} errors={errors} underruns={} dropped={} queue_ms={}",m.metrics.underruns.load(Relaxed),m.metrics.dropped.load(Relaxed),m.metrics.output_queue.load(Relaxed)*1000/48000);
-                if gate {
-                    let raw = f32::from_bits(m.metrics.gate_input.load(Relaxed));
-                    let filtered = f32::from_bits(m.metrics.gate_output.load(Relaxed));
-                    println!(
-                        "GATE_RAW={raw} GATE_OUT={filtered} GATE_OPEN={}",
-                        m.metrics.gate_open.load(Relaxed)
-                    );
-                    if raw == 0. || filtered != 0. || m.metrics.gate_open.load(Relaxed) != 0 {
-                        std::process::exit(1);
-                    }
-                }
+                println!("frames={frames} processed={processed} visual_bars={bars} errors={errors} underruns={} dropped={} queue_ms={}",m.metrics.underruns.load(Relaxed),m.metrics.dropped.load(Relaxed),m.metrics.output_queue.load(Relaxed)*1000/48000);
                 if frames == 0 || processed == 0 || bars == 0 || errors > 0 {
                     std::process::exit(1);
                 }
