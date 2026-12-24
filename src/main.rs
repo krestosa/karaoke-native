@@ -9,6 +9,13 @@ mod native_audio;
 mod wasapi;
 use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 fn main() {
+    if std::env::args().any(|a| a == "--native-test-server") {
+        if let Err(e) = lan::native_test_server() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--period-modes") {
         if let Err(e) = wasapi::probe_modes() {
             eprintln!("{e}");

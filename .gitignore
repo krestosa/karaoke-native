@@ -16,3 +16,6 @@ Thumbs.db
 /ui/.vs/
 /ui/publish/
 /ui/*.user
+
+/KaraokeMic.apk
+*.keystore

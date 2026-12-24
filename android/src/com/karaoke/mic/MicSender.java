@@ -1,0 +1,143 @@
+package com.karaoke.mic;
+import android.content.Context;
+import android.media.*;
+import android.os.Process;
+import android.os.SystemClock;
+import java.net.*;
+import java.nio.*;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+final class MicSender implements Runnable {
+    interface Listener {void update(String text,int level);void ended(String message);}
+    private final Context context;
+    private final String host;
+    private final int port;
+    private final SecretKeySpec key;
+    private final Listener listener;
+    private volatile boolean stop;
+    private volatile AudioRecord active;
+    private volatile DatagramSocket socket;
+    private volatile long lastAck;
+    private volatile int sent,acknowledged=-1;
+    private final long[] sendTimes=new long[256];
+    private volatile double rtt;
+    MicSender(Context context,String host,int port,byte[] secret,Listener listener){
+        this.context=context.getApplicationContext();this.host=host;this.port=port;
+        this.key=new SecretKeySpec(secret.clone(),"AES");this.listener=listener;
+    }
+    void stop(){
+        stop=true;DatagramSocket s=socket;if(s!=null)s.close();
+        AudioRecord r=active;if(r!=null)try{r.stop();}catch(Exception ignored){}
+    }
+    private byte[] crypt(Cipher c,int mode,byte[] challenge,int seq,byte[] data)throws Exception{
+        byte[] nonce=ByteBuffer.allocate(12).put(challenge).putInt(seq).array();
+        c.init(mode,key,new GCMParameterSpec(128,nonce));return c.doFinal(data);
+    }
+    private static byte[] magic(String s){return s.getBytes(StandardCharsets.US_ASCII);}
+    private static boolean has(byte[] data,String s){return Arrays.equals(Arrays.copyOf(data,4),magic(s));}
+    private static byte[] message(String tag,byte[] token,byte[] suffix){
+        return ByteBuffer.allocate(4+token.length+suffix.length).put(magic(tag)).put(token).put(suffix).array();
+    }
+    private static void send(DatagramSocket s,byte[] data)throws Exception{s.send(new DatagramPacket(data,data.length));}
+    private byte[] receive(DatagramSocket s)throws Exception{
+        byte[] b=new byte[128];DatagramPacket p=new DatagramPacket(b,b.length);s.receive(p);return Arrays.copyOf(b,p.getLength());
+    }
+    private byte[] handshake(DatagramSocket s)throws Exception{
+        byte[] hello=new byte[8];new SecureRandom().nextBytes(hello);
+        Cipher c=Cipher.getInstance("AES/GCM/NoPadding");byte[] challenge=null;
+        s.setSoTimeout(400);
+        for(int i=0;i<4&&!stop&&challenge==null;i++){
+            send(s,message("KMH2",hello,new byte[0]));
+            try{byte[] b=receive(s);if(b.length==20&&has(b,"KMC2")&&Arrays.equals(hello,Arrays.copyOfRange(b,4,12)))challenge=Arrays.copyOfRange(b,12,20);}
+            catch(SocketTimeoutException ignored){}
+        }
+        if(challenge==null)throw new IllegalStateException("La PC no responde por UDP");
+        byte[] auth=message("KMA2",challenge,crypt(c,Cipher.ENCRYPT_MODE,challenge,-1,new byte[0]));
+        for(int i=0;i<4&&!stop;i++){
+            send(s,auth);
+            try{byte[] b=receive(s);if(b.length==28&&has(b,"KMO2")&&Arrays.equals(challenge,Arrays.copyOfRange(b,4,12))&&crypt(c,Cipher.DECRYPT_MODE,challenge,-2,Arrays.copyOfRange(b,12,28)).length==0)return challenge;}
+            catch(SocketTimeoutException ignored){}
+        }
+        throw new IllegalStateException("Emparejamiento no confirmado");
+    }
+    private void acks(DatagramSocket s,byte[] challenge){
+        try{
+            Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
+            while(!stop&&!s.isClosed()){
+                try{
+                    byte[] b=receive(s);
+                    if(b.length!=32||!has(b,"KMF2")||!Arrays.equals(challenge,Arrays.copyOfRange(b,4,12)))continue;
+                    int seq=ByteBuffer.wrap(b,12,4).getInt();
+                    if(seq<0||seq>=sent||seq<=acknowledged)continue;
+                    if(crypt(c,Cipher.DECRYPT_MODE,challenge,seq|0x80000000,Arrays.copyOfRange(b,16,32)).length!=0)continue;
+                    long start; synchronized(sendTimes){start=sendTimes[seq&255];}
+                    long now=SystemClock.elapsedRealtimeNanos();
+                    if(start!=0&&sent-seq<=256){double ms=(now-start)/1e6;rtt=rtt==0?ms:0.8*rtt+0.2*ms;}
+                    acknowledged=seq;lastAck=SystemClock.elapsedRealtime();
+                }catch(SocketTimeoutException ignored){}catch(javax.crypto.AEADBadTagException ignored){}
+            }
+        }catch(Exception ignored){}
+    }
+    @Override public void run(){
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+        AudioRecord record=null;Thread ackThread=null;String failure=null;
+        try{
+            InetAddress address=InetAddress.getByName(host);
+            if(!address.isSiteLocalAddress())throw new IllegalArgumentException("Solo LAN privada");
+            DatagramSocket udp=new DatagramSocket();socket=udp;udp.connect(address,port);
+            udp.setSendBufferSize(8192);
+            byte[] challenge=handshake(udp);
+            if(stop)return;
+            int min=AudioRecord.getMinBufferSize(48000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);
+            if(min<=0)throw new IllegalStateException("PCM 48 kHz no compatible");
+            AudioManager manager=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+            boolean raw="true".equals(manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED));
+            record=new AudioRecord.Builder()
+                .setAudioSource(raw?MediaRecorder.AudioSource.UNPROCESSED:MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                .setBufferSizeInBytes(min).build();
+            if(record.getState()!=AudioRecord.STATE_INITIALIZED)throw new IllegalStateException("Micrófono no disponible");
+            int buffer=record.getBufferSizeInFrames();
+            active=record;record.startRecording();
+            if(record.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)throw new IllegalStateException("No inició la captura");
+            lastAck=SystemClock.elapsedRealtime();udp.setSoTimeout(250);
+            ackThread=new Thread(()->acks(udp,challenge),"Karaoke UDP ack");ackThread.start();
+            Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
+            short[] frame=new short[240];byte[] plain=new byte[480];
+            ByteBuffer pcm=ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN);
+            int seq=0;long lastUI=0;double energy=0;long count=0;
+            while(!stop&&seq<0x7ffffffe){
+                int offset=0;
+                while(offset<frame.length&&!stop){
+                    int n=record.read(frame,offset,frame.length-offset,AudioRecord.READ_BLOCKING);
+                    if(n<0)throw new IllegalStateException("Error de captura "+n);offset+=n;
+                }
+                if(stop)break;
+                pcm.clear();for(short v:frame){pcm.putShort(v);double x=v/32768.0;energy+=x*x;count++;}
+                byte[] cipher=crypt(c,Cipher.ENCRYPT_MODE,challenge,seq,plain);
+                byte[] data=ByteBuffer.allocate(16+cipher.length).put(magic("KMD2")).put(challenge).putInt(seq).put(cipher).array();
+                synchronized(sendTimes){sendTimes[seq&255]=SystemClock.elapsedRealtimeNanos();}
+                sent=seq+1;send(udp,data);seq++;
+                long now=SystemClock.elapsedRealtime();
+                if(now-lastAck>5000)throw new IllegalStateException("Sin confirmación de la PC");
+                if(now-lastUI>=1000){
+                    int level=(int)Math.max(0,Math.min(100,(20*Math.log10(Math.max(0.000001,Math.sqrt(energy/Math.max(1,count))))+60)*100/60));
+                    String status=(acknowledged>=0?"En directo":"Conectando…")+" | UDP | PCM 48 kHz | búfer Android "+String.format(java.util.Locale.US,"%.1f",buffer/48.0)+" ms | RTT "+String.format(java.util.Locale.US,"%.1f",rtt)+" ms | enviados "+seq;
+                    android.util.Log.i("KaraokeMic",status);listener.update(status,level);
+                    energy=0;count=0;lastUI=now;
+                }
+            }
+        }catch(Exception e){if(!stop)failure=e.getMessage()==null?"Conexión interrumpida":e.getMessage();}
+        finally{
+            stop=true;DatagramSocket s=socket;if(s!=null)s.close();
+            if(record!=null){try{record.stop();}catch(Exception ignored){}active=null;record.release();}
+            if(ackThread!=null)try{ackThread.join(500);}catch(InterruptedException ignored){}
+            listener.ended(failure);
+        }
+    }
+}

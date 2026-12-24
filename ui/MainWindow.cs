@@ -303,7 +303,8 @@ public sealed class MainWindow : Window
         for(int y=0;y<q.Size;y++)for(int x=0;x<q.Size;x++)if(q.Bits[y*q.Size+x]=='1'){var pixel=new Rectangle{Width=step,Height=step,Fill=black};Canvas.SetLeft(pixel,(x+4)*step);Canvas.SetTop(pixel,(y+4)*step);code.Children.Add(pixel);}
         var stack=new StackPanel{Spacing=5,HorizontalAlignment=HorizontalAlignment.Center};
         stack.Children.Add(code);
-        dialog=new ContentDialog{Title="Conectar micrófono",XamlRoot=root.XamlRoot,Content=stack,PrimaryButtonText="Copiar enlace",SecondaryButtonText="Detener Wi-Fi",CloseButtonText="Cerrar"};
+        stack.Children.Add(new TextBlock{Text="Escaneá el QR desde Karaoke Mic en Android.",TextWrapping=TextWrapping.Wrap,FontSize=12,MaxWidth=230,TextAlignment=TextAlignment.Center});
+        dialog=new ContentDialog{Title="Conectar app Android",XamlRoot=root.XamlRoot,Content=stack,PrimaryButtonText="Copiar enlace",SecondaryButtonText="Detener Wi-Fi",CloseButtonText="Cerrar"};
         dialog.PrimaryButtonClick+=(_,e)=>{var data=new DataPackage();data.SetText(q.Url);Clipboard.SetContent(data);e.Cancel=true;};
         dialog.SecondaryButtonClick+=(_,_)=>{engine.LAN(false);Refresh();};
         try{await dialog.ShowAsync();}finally{dialog=null;}

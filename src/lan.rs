@@ -196,7 +196,7 @@ impl Peer {
             self.target = self.target.clamp(2, 4);
         }
         let cap = if self.low_latency {
-            6
+            self.target + 4
         } else {
             (self.target + 4).clamp(7, 28)
         };
@@ -214,7 +214,7 @@ impl Peer {
     }
     fn tick(&mut self, raw: &mut [f32; FRAME], filtered: &mut [f32; FRAME]) -> Option<bool> {
         if self.low_latency {
-            while self.packets.len() > 5 {
+            while self.packets.len() > self.target + 4 {
                 self.packets.pop_first();
                 self.evicted += 1;
                 self.discontinuity = true;
@@ -472,6 +472,151 @@ fn open(c: &Aes256Gcm, challenge: &[u8; 8], seq: u32, bytes: &[u8]) -> Option<Ve
     c.decrypt(Nonce::from_slice(&nonce(challenge, seq)), bytes)
         .ok()
 }
+// Native clients use authenticated UDP datagrams; no web page, TCP
+// retransmission or Internet service is involved. The receiver issues a
+// fresh challenge, preventing a replay from creating a new session.
+struct UdpPeer {
+    challenge: [u8; 8],
+    hello: [u8; 8],
+    seen: Instant,
+    slot: Option<Slot>,
+    id: u64,
+    last: Option<u32>,
+    budget: Instant,
+    samples: usize,
+    ack: Instant,
+}
+fn native_udp(socket: UdpSocket, state: Shared) {
+    let _timing = RealtimeTiming::new();
+    let c = cipher(&state.key);
+    let mut peers: BTreeMap<SocketAddr, UdpPeer> = BTreeMap::new();
+    let mut buf = [0u8; 1024];
+    while !state.stop.load(Relaxed) {
+        let now = Instant::now();
+        peers.retain(|_, p| now.saturating_duration_since(p.seen) < Duration::from_secs(2));
+        let (n, addr) = match socket.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(_) => break,
+        };
+        let now = Instant::now();
+        if !matches!(addr.ip(),std::net::IpAddr::V4(ip) if ip.is_private()||ip.is_loopback()) {
+            continue;
+        }
+        if n == 12 && &buf[..4] == b"KMH2" {
+            let hello: [u8; 8] = buf[4..12].try_into().unwrap();
+            if !peers.contains_key(&addr) && peers.len() >= 16 {
+                continue;
+            }
+            if peers
+                .get(&addr)
+                .is_some_and(|p| p.slot.is_some() || p.hello != hello)
+            {
+                continue;
+            }
+            let p = peers.entry(addr).or_insert_with(|| {
+                let mut challenge = [0; 8];
+                OsRng.fill_bytes(&mut challenge);
+                UdpPeer {
+                    challenge,
+                    hello,
+                    seen: now,
+                    slot: None,
+                    id: 0,
+                    last: None,
+                    budget: now,
+                    samples: 0,
+                    ack: now,
+                }
+            });
+            let mut reply = [0u8; 20];
+            reply[..4].copy_from_slice(b"KMC2");
+            reply[4..12].copy_from_slice(&hello);
+            reply[12..].copy_from_slice(&p.challenge);
+            let _ = socket.send_to(&reply, addr);
+            continue;
+        }
+        let Some(p) = peers.get_mut(&addr) else {
+            continue;
+        };
+        if n < 12 || buf[4..12] != p.challenge {
+            continue;
+        }
+        if n == 28 && &buf[..4] == b"KMA2" {
+            if open(&c, &p.challenge, u32::MAX, &buf[12..n]).as_deref() != Some(&[]) {
+                continue;
+            }
+            if p.slot.is_none() {
+                let Some(guard) = slot(&state.active, MAX_PEERS) else {
+                    continue;
+                };
+                p.slot = Some(guard);
+                p.id = state.ids.fetch_add(1, Relaxed);
+            }
+            p.seen = now;
+            let mut reply = b"KMO2".to_vec();
+            reply.extend(p.challenge);
+            reply.extend(encrypt(&c, &p.challenge, u32::MAX - 1, &[]));
+            let _ = socket.send_to(&reply, addr);
+            continue;
+        }
+        if n != 16 + FRAME * 2 + 16 || &buf[..4] != b"KMD2" || p.slot.is_none() {
+            continue;
+        }
+        let seq = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+        if seq >= 0x7fff_fffe || p.last.is_some_and(|s| seq <= s) {
+            continue;
+        }
+        let Some(pcm) = open(&c, &p.challenge, seq, &buf[16..n]) else {
+            continue;
+        };
+        if pcm.len() != FRAME * 2 {
+            continue;
+        }
+        p.last = Some(seq);
+        p.seen = now;
+        if now.saturating_duration_since(p.budget) >= Duration::from_secs(1) {
+            p.budget = now;
+            p.samples = 0;
+        }
+        p.samples += FRAME;
+        if p.samples > 76800 {
+            continue;
+        }
+        let samples = pcm
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        if state
+            .tx
+            .try_send(Packet {
+                id: p.id,
+                seq,
+                rate: 48000,
+                samples,
+                arrived: now,
+            })
+            .is_err()
+        {
+            state.metrics.late.fetch_add(1, Relaxed);
+        }
+        if now.saturating_duration_since(p.ack) >= Duration::from_millis(100) {
+            let mut reply = b"KMF2".to_vec();
+            reply.extend(p.challenge);
+            reply.extend(seq.to_be_bytes());
+            reply.extend(encrypt(&c, &p.challenge, seq | 0x8000_0000, &[]));
+            let _ = socket.send_to(&reply, addr);
+            p.ack = now;
+        }
+    }
+}
 fn ws_audio(mut ws: WebSocket<TcpStream>, state: &Shared) {
     let c = cipher(&state.key);
     let mut challenge = [0; 8];
@@ -611,32 +756,48 @@ pub struct Lan {
     pub output: RemoteOutput,
     pub history: HeapConsumer<f32>,
     pub url: String,
+    web_url: String,
     pub peers: Arc<AtomicUsize>,
     pub sources: Sources,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
+    udp: Option<JoinHandle<()>>,
 }
 impl Lan {
     pub fn start(output: Option<&cpal::Device>, gain: f32) -> Result<Self, String> {
-        Self::bind(lan_address()?, PORT, output, gain)
+        Self::bind(lan_address()?, PORT, output, gain, false)
     }
     fn bind(
         ip: Ipv4Addr,
         port: u16,
         output: Option<&cpal::Device>,
         gain: f32,
+        web_diagnostic: bool,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind(SocketAddrV4::new(ip, port))
-            .map_err(|e| format!("Servidor LAN: {e}"))?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let udp = UdpSocket::bind(SocketAddrV4::new(ip, port))
+            .map_err(|e| format!("Servidor UDP LAN: {e}"))?;
+        let port = udp.local_addr().map_err(|e| e.to_string())?.port();
+        let listener = if web_diagnostic {
+            let s = TcpListener::bind(SocketAddrV4::new(ip, port))
+                .map_err(|e| format!("Servidor de diagnóstico: {e}"))?;
+            s.set_nonblocking(true).map_err(|e| e.to_string())?;
+            Some(s)
+        } else {
+            None
+        };
+        udp.set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|e| e.to_string())?;
         let (output, p) = RemoteOutput::start(output, gain)?;
         let (visual, history) = HeapRb::new(512).split();
         let mut key = [0; 32];
         OsRng.fill_bytes(&mut key);
-        let url = format!(
+        let web_url = format!(
             "{PAGE}?v=019#host={ip}:{port}&frame=240&key={}",
+            hex::encode(key)
+        );
+        let url = format!(
+            "karaokemic://join?host={ip}&port={port}&key={}",
             hex::encode(key)
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -654,49 +815,55 @@ impl Lan {
             ids: Arc::new(AtomicU64::new(1)),
             metrics: output.metrics.clone(),
         };
-        let server = thread::spawn(move || {
-            let connections = Arc::new(AtomicUsize::new(0));
-            let mut jobs: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
-            while !state.stop.load(Relaxed) {
-                jobs.retain(|(_, j)| !j.is_finished());
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if let Some(guard) = slot(&connections, 16) {
-                            let state = state.clone();
-                            if let Ok(handle) = stream.try_clone() {
-                                jobs.push((
-                                    handle,
-                                    thread::spawn(move || {
-                                        let _guard = guard;
-                                        serve(stream, state);
-                                    }),
-                                ));
+        let udp_state = state.clone();
+        let udp = thread::spawn(move || native_udp(udp, udp_state));
+        let server = listener.map(|listener| {
+            thread::spawn(move || {
+                let connections = Arc::new(AtomicUsize::new(0));
+                let mut jobs: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
+                while !state.stop.load(Relaxed) {
+                    jobs.retain(|(_, j)| !j.is_finished());
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if let Some(guard) = slot(&connections, 16) {
+                                let state = state.clone();
+                                if let Ok(handle) = stream.try_clone() {
+                                    jobs.push((
+                                        handle,
+                                        thread::spawn(move || {
+                                            let _guard = guard;
+                                            serve(stream, state);
+                                        }),
+                                    ));
+                                }
                             }
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(_) => break,
                 }
-            }
-            drop(listener);
-            for (socket, _) in &jobs {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-            for (_, job) in jobs {
-                let _ = job.join();
-            }
+                drop(listener);
+                for (socket, _) in &jobs {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+                for (_, job) in jobs {
+                    let _ = job.join();
+                }
+            })
         });
         Ok(Self {
             output,
             history,
             url,
+            web_url,
             peers,
             sources,
             stop,
             worker: Some(worker),
-            server: Some(server),
+            server,
+            udp: Some(udp),
         })
     }
 }
@@ -704,6 +871,9 @@ impl Drop for Lan {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        if let Some(w) = self.udp.take() {
             let _ = w.join();
         }
         if let Some(w) = self.server.take() {
@@ -717,6 +887,109 @@ fn encrypt(c: &Aes256Gcm, n: &[u8; 8], seq: u32, pcm: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_udp_auth_replay_and_limit() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let (tx, rx) = mpsc::sync_channel(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let key = [13; 32];
+        let state = Shared {
+            stop: stop.clone(),
+            key,
+            tx,
+            active: active.clone(),
+            ids: Arc::new(AtomicU64::new(1)),
+            metrics: Arc::new(Metrics::default()),
+        };
+        let worker = thread::spawn(move || native_udp(socket, state));
+        struct Cleanup(Arc<AtomicBool>, Option<JoinHandle<()>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+                if let Some(w) = self.1.take() {
+                    w.join().unwrap();
+                }
+            }
+        }
+        let _cleanup = Cleanup(stop, Some(worker));
+        let c = cipher(&key);
+        let mut clients = Vec::new();
+        let connect = |hello: u8| {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client.connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            let mut req = b"KMH2".to_vec();
+            req.extend([hello; 8]);
+            client.send(&req).unwrap();
+            let mut buf = [0; 128];
+            assert_eq!(client.recv(&mut buf).unwrap(), 20);
+            assert_eq!(&buf[..4], b"KMC2");
+            assert_eq!(&buf[4..12], &[hello; 8]);
+            let challenge: [u8; 8] = buf[12..20].try_into().unwrap();
+            (client, challenge)
+        };
+        let auth = |client: &UdpSocket, challenge: &[u8; 8], valid: bool| {
+            let mut msg = b"KMA2".to_vec();
+            msg.extend(challenge);
+            let tag = if valid {
+                encrypt(&c, challenge, u32::MAX, &[])
+            } else {
+                vec![0; 16]
+            };
+            msg.extend(tag);
+            client.send(&msg).unwrap();
+            let mut buf = [0; 128];
+            match client.recv(&mut buf) {
+                Ok(28) => {
+                    &buf[..4] == b"KMO2"
+                        && open(&c, challenge, u32::MAX - 1, &buf[12..28]).as_deref() == Some(&[])
+                }
+                _ => false,
+            }
+        };
+        let (bad, ch) = connect(99);
+        assert!(!auth(&bad, &ch, false));
+        assert_eq!(active.load(Relaxed), 0);
+        for i in 0..4 {
+            let (client, ch) = connect(i);
+            assert!(auth(&client, &ch, true));
+            clients.push((client, ch));
+        }
+        assert_eq!(active.load(Relaxed), 4);
+        let (fifth, ch) = connect(5);
+        assert!(!auth(&fifth, &ch, true));
+        for (client, ch) in &clients {
+            let mut msg = b"KMD2".to_vec();
+            msg.extend(ch);
+            msg.extend(0u32.to_be_bytes());
+            msg.extend(encrypt(&c, ch, 0, &[7; FRAME * 2]));
+            client.send(&msg).unwrap();
+            client.send(&msg).unwrap();
+            let mut corrupt = b"KMD2".to_vec();
+            corrupt.extend(ch);
+            corrupt.extend(1u32.to_be_bytes());
+            let mut tag = encrypt(&c, ch, 1, &[9; FRAME * 2]);
+            tag[0] ^= 1;
+            corrupt.extend(tag);
+            client.send(&corrupt).unwrap();
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let p = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(p.seq, 0);
+            assert_eq!(p.samples, vec![1799; FRAME]);
+            ids.insert(p.id);
+        }
+        assert_eq!(ids.len(), 4);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
     #[test]
     fn authenticated_audio() {
         let c = cipher(&[1; 32]);
@@ -750,7 +1023,7 @@ mod tests {
         assert!(!p.accept(mk(1)));
     }
     #[test]
-    fn low_latency_keeps_at_most_six_queued_blocks() {
+    fn low_latency_keeps_at_most_eight_queued_blocks() {
         let now = Instant::now();
         let mk = |seq| Packet {
             id: 1,
@@ -763,12 +1036,12 @@ mod tests {
         p.set_low_latency(true);
         for i in 0..100 {
             assert!(p.accept(mk(i)));
-            assert!(p.packets.len() <= 6);
+            assert!(p.packets.len() <= 8);
             assert!(p.target <= 4);
         }
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
         assert_eq!(p.tick(&mut a, &mut b), Some(true));
-        assert!(p.packets.len() <= 4);
+        assert!(p.packets.len() <= 7);
     }
     #[test]
     fn jitter_recovers_after_transient_stall() {
@@ -813,9 +1086,9 @@ mod tests {
 }
 pub fn loopback_test() -> Result<(), String> {
     let fast = std::env::args().any(|a| a == "--lan-test-fast");
-    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0.)?;
+    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0., true)?;
     lan.output.metrics.low_latency.store(fast as u32, Relaxed);
-    let (_, fragment) = lan.url.split_once('#').ok_or("URL")?;
+    let (_, fragment) = lan.web_url.split_once('#').ok_or("URL")?;
     let (host, key) = fragment
         .strip_prefix("host=")
         .ok_or("URL")?
@@ -940,12 +1213,12 @@ pub fn loopback_test() -> Result<(), String> {
     Ok(())
 }
 pub fn browser_test_server(low_latency: bool) -> Result<(), String> {
-    let lan = Lan::start(None, 0.0)?;
+    let lan = Lan::bind(lan_address()?, PORT, None, 0., true)?;
     lan.output
         .metrics
         .low_latency
         .store(low_latency as u32, Relaxed);
-    println!("URL={}", lan.url);
+    println!("URL={}", lan.web_url);
     use std::io::Write;
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -958,5 +1231,18 @@ pub fn browser_test_server(low_latency: bool) -> Result<(), String> {
         lan.output.metrics.errors.load(Relaxed),
         lan.output.metrics.received.load(Relaxed),lan.output.metrics.missing.load(Relaxed),lan.output.metrics.late.load(Relaxed),lan.output.metrics.underruns.load(Relaxed),lan.output.metrics.dropped.load(Relaxed),lan.output.metrics.jitter_frames.load(Relaxed)*FRAME_MS,lan.output.metrics.output_queue.load(Relaxed)*1000/48000,lan.output.metrics.played.load(Relaxed),lan.output.metrics.arrival_gap_ms.load(Relaxed)
     );
+    Ok(())
+}
+
+pub fn native_test_server() -> Result<(), String> {
+    let lan = Lan::start(None, 0.)?;
+    lan.output.metrics.low_latency.store(1, Relaxed);
+    use std::io::Write;
+    println!("URL={}", lan.url);
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    let m = &lan.output.metrics;
+    println!("PEERS={} RECEIVED={} PLAYED={} MISSING={} LATE={} UNDERRUNS={} DROPPED={} JITTER_MS={} OUTPUT_MS={} GAP_MAX_MS={} ERRORS={}",lan.peers.load(Relaxed),m.received.load(Relaxed),m.played.load(Relaxed),m.missing.load(Relaxed),m.late.load(Relaxed),m.underruns.load(Relaxed),m.dropped.load(Relaxed),m.jitter_frames.load(Relaxed)*FRAME_MS,m.output_queue.load(Relaxed)*1000/48000,m.arrival_gap_ms.load(Relaxed),m.errors.load(Relaxed));
     Ok(())
 }
