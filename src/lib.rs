@@ -4,6 +4,7 @@ mod audio;
 mod dsp;
 #[allow(dead_code)]
 mod lan;
+mod native_audio;
 use serde_json::{json, Value};
 use std::{ffi::CString, os::raw::c_char, sync::atomic::Ordering::Relaxed};
 
@@ -102,6 +103,8 @@ impl Engine {
             metrics = json!({"jitter":m.jitter_frames.load(Relaxed)*10,"output":m.output_queue.load(Relaxed)*1000/48000,"missing":m.missing.load(Relaxed)+m.late.load(Relaxed),"underruns":m.underruns.load(Relaxed)});
         }
         if let Some(m) = &self.monitor {
+            metrics["pc_native"] = json!(m.metrics.native_backend.load(Relaxed));
+            metrics["pc_padding_us"] = json!(m.metrics.endpoint_padding_us.load(Relaxed));
             metrics["pc_queue"] = json!(m.metrics.output_queue.load(Relaxed) * 1000 / 48000);
             metrics["pc_quantum"] = json!(m.metrics.output_quantum.load(Relaxed) * 1000 / 48000);
             metrics["pc_underruns"] = json!(m.metrics.underruns.load(Relaxed));

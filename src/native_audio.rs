@@ -1,0 +1,525 @@
+//! Event-driven shared WASAPI monitor. All COM objects live on one worker.
+use crate::{
+    audio::Metrics,
+    dsp::{Resampler, FRAME, RATE},
+};
+use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc, Arc,
+    },
+    thread,
+};
+use windows::{
+    core::{w, BSTR, GUID, PCWSTR},
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Media::Audio::*,
+        System::{
+            Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+                COINIT_MULTITHREADED, STGM_READ,
+            },
+            Threading::{
+                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+                WaitForMultipleObjects,
+            },
+        },
+        UI::Shell::PropertiesSystem::PROPERTYKEY,
+    },
+};
+type R<T> = Result<T, String>;
+fn err(e: windows::core::Error) -> String {
+    e.to_string()
+}
+struct Event(HANDLE);
+impl Event {
+    unsafe fn new() -> R<Self> {
+        CreateEventW(None, false, false, PCWSTR::null())
+            .map(Self)
+            .map_err(err)
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+struct Com;
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+struct Mmcss(HANDLE);
+impl Drop for Mmcss {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
+struct Format(*mut WAVEFORMATEX);
+impl Drop for Format {
+    fn drop(&mut self) {
+        unsafe {
+            CoTaskMemFree(Some(self.0.cast()));
+        }
+    }
+}
+struct Endpoint {
+    client: IAudioClient3,
+    event: Event,
+    rate: u32,
+    channels: usize,
+    period: u32,
+    capacity: u32,
+}
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+// Match the selected CPAL endpoint name only when it is unique. Duplicate
+// or unavailable names fall back to CPAL's exact device identity.
+unsafe fn select_device(
+    e: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    selected: Option<&str>,
+) -> R<IMMDevice> {
+    let Some(name) = selected else {
+        return e.GetDefaultAudioEndpoint(flow, eConsole).map_err(err);
+    };
+    let devices = e
+        .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+        .map_err(err)?;
+    let key = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    let mut found = None;
+    for i in 0..devices.GetCount().map_err(err)? {
+        let d = devices.Item(i).map_err(err)?;
+        let store = d.OpenPropertyStore(STGM_READ).map_err(err)?;
+        let value = store.GetValue(&key).map_err(err)?;
+        let label = BSTR::try_from(&value).map_err(err)?.to_string();
+        if label == name {
+            if found.is_some() {
+                return Err("Nombre de dispositivo ambiguo".into());
+            }
+            found = Some(d);
+        }
+    }
+    found.ok_or_else(|| "Dispositivo seleccionado no disponible".into())
+}
+unsafe fn endpoint(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    selected: Option<&str>,
+) -> R<Endpoint> {
+    let device = select_device(enumerator, flow, selected)?;
+    let client: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(err)?;
+    let format = Format(client.GetMixFormat().map_err(err)?);
+    let f = std::ptr::read_unaligned(format.0);
+    let rate = f.nSamplesPerSec;
+    let float = f.wFormatTag == 3
+        || (f.wFormatTag == 0xfffe
+            && f.cbSize >= 22
+            && std::ptr::read_unaligned(std::ptr::addr_of!(
+                (*(format.0 as *const WAVEFORMATEXTENSIBLE)).SubFormat
+            )) == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71));
+    if !float
+        || f.wBitsPerSample != 32
+        || f.nChannels == 0
+        || f.nChannels > 64
+        || f.nBlockAlign as usize != f.nChannels as usize * 4
+        || !(8000..=384000).contains(&rate)
+    {
+        return Err("Formato WASAPI nativo no compatible".into());
+    }
+    let (mut default, mut fundamental, mut minimum, mut maximum) = (0, 0, 0, 0);
+    client
+        .GetSharedModeEnginePeriod(
+            format.0,
+            &mut default,
+            &mut fundamental,
+            &mut minimum,
+            &mut maximum,
+        )
+        .map_err(err)?;
+    if minimum == 0 {
+        return Err("Período WASAPI inválido".into());
+    }
+    let mut period = minimum;
+    if client
+        .InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minimum, format.0, None)
+        .is_err()
+    {
+        let mut current = 0;
+        let mut current_fmt = std::ptr::null_mut();
+        client
+            .GetCurrentSharedModeEnginePeriod(&mut current_fmt, &mut current)
+            .map_err(err)?;
+        let _current_format = Format(current_fmt);
+        if current == 0 {
+            return Err("Período compartido no disponible".into());
+        }
+        client
+            .InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, current, format.0, None)
+            .map_err(err)?;
+        period = current;
+    }
+    let event = Event::new()?;
+    client.SetEventHandle(event.0).map_err(err)?;
+    let capacity = client.GetBufferSize().map_err(err)?;
+    if capacity == 0 || period > capacity || capacity > f.nSamplesPerSec {
+        return Err("Búfer WASAPI inválido".into());
+    }
+    Ok(Endpoint {
+        client,
+        event,
+        rate: f.nSamplesPerSec,
+        channels: f.nChannels as usize,
+        period,
+        capacity,
+    })
+}
+pub struct Native {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Native {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+impl Native {
+    pub fn start(
+        input: Option<String>,
+        output: Option<String>,
+        gain: f32,
+    ) -> R<(Self, Arc<Metrics>, HeapConsumer<f32>, u32)> {
+        let (visual, history) = HeapRb::<f32>::new(512).split();
+        let m = Arc::new(Metrics::default());
+        m.set_gain(gain);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let s = stop.clone();
+        let metrics = m.clone();
+        let worker = thread::Builder::new()
+            .name("karaoke-wasapi".into())
+            .spawn(move || {
+                let result = unsafe {
+                    run(
+                        &s,
+                        &metrics,
+                        visual,
+                        &tx,
+                        input.as_deref(),
+                        output.as_deref(),
+                    )
+                };
+                if let Err(e) = result {
+                    let _ = tx.try_send(Err(e));
+                    metrics.errors.fetch_add(1, Relaxed);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let native = Self {
+            stop,
+            worker: Some(worker),
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(rate)) => Ok((native, m, history, rate)),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+// Bound software FIFO; no per-packet allocations. The phase accumulator
+// bridges independent device clocks, with a small adaptive rate correction.
+struct Bridge {
+    q: VecDeque<f32>,
+    phase: f64,
+    gain: f32,
+}
+impl Bridge {
+    fn new() -> Self {
+        Self {
+            q: VecDeque::with_capacity(RATE as usize / 5),
+            phase: 0.,
+            gain: 0.,
+        }
+    }
+    fn sample(&mut self, step: f64, gain: f32) -> Option<f32> {
+        let a = *self.q.front()?;
+        let b = self.q.get(1).copied().unwrap_or(a);
+        let s = a + (b - a) * self.phase as f32;
+        self.phase += step;
+        while self.phase >= 1. {
+            self.phase -= 1.;
+            if self.q.pop_front().is_none() {
+                self.phase = 0.;
+                break;
+            }
+        }
+        if self.q.is_empty() {
+            self.phase = 0.;
+        }
+        self.gain += (gain - self.gain) * 0.004;
+        Some((s * self.gain).clamp(-1., 1.))
+    }
+}
+unsafe fn run(
+    stop: &AtomicBool,
+    m: &Metrics,
+    mut visual: HeapProducer<f32>,
+    tx: &mpsc::SyncSender<R<u32>>,
+    input_name: Option<&str>,
+    output_name: Option<&str>,
+) -> R<()> {
+    CoInitializeEx(None, COINIT_MULTITHREADED)
+        .ok()
+        .map_err(err)?;
+    let _com = Com;
+    let e: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
+    let input = endpoint(&e, eCapture, input_name)?;
+    let output = endpoint(&e, eRender, output_name)?;
+    let capture: IAudioCaptureClient = input.client.GetService().map_err(err)?;
+    let render: IAudioRenderClient = output.client.GetService().map_err(err)?;
+    let mut task = 0;
+    let priority = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
+        .or_else(|_| AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task))
+        .ok()
+        .map(Mmcss);
+    m.mmcss.store(priority.is_some() as u32, Relaxed);
+    m.native_backend.store(1, Relaxed);
+    m.input_period_us.store(
+        (input.period as u64 * 1_000_000 / input.rate as u64) as u32,
+        Relaxed,
+    );
+    m.output_period_us.store(
+        (output.period as u64 * 1_000_000 / output.rate as u64) as u32,
+        Relaxed,
+    );
+    m.endpoint_latency_us.store(
+        ((input.client.GetStreamLatency().map_err(err)?
+            + output.client.GetStreamLatency().map_err(err)?)
+            / 10)
+            .max(0) as u32,
+        Relaxed,
+    );
+    let quantum = (output.period as u64 * RATE as u64).div_ceil(output.rate as u64) as usize;
+    m.output_quantum.store(quantum as u32, Relaxed);
+    m.min_quantum.store(quantum as u32, Relaxed);
+    m.max_quantum.store(quantum as u32, Relaxed);
+    let mut bridge = Bridge::new();
+    let mut resampler = Resampler::new(input.rate);
+    let (mut power, mut peak, mut count) = (0f32, 0f32, 0usize);
+    let mut started = false;
+    let mut settled = false;
+    let mut last_event = std::time::Instant::now();
+    let mut first_packet = true;
+    let mut pending_render: Option<std::time::Instant> = None;
+    let render_period =
+        std::time::Duration::from_secs_f64(output.period as f64 / output.rate as f64);
+    input.client.Start().map_err(err)?;
+    let handles = [input.event.0, output.event.0];
+    // Fill only one negotiated render period, not the entire endpoint buffer.
+    // Leave roughly one capture period available to bridge asynchronous clocks.
+    let input_q = (input.period as u64 * RATE as u64).div_ceil(input.rate as u64) as usize;
+    let target = input_q.max(quantum) + (quantum / 10).clamp(4, 48);
+    let limit = (target + input_q + quantum).min(RATE as usize / 5 - 1);
+    while !stop.load(Relaxed) {
+        let status = WaitForMultipleObjects(&handles, false, 100);
+        if status == WAIT_FAILED {
+            return Err("Error de espera WASAPI".into());
+        }
+        if status == WAIT_TIMEOUT {
+            if last_event.elapsed().as_secs() >= 2 {
+                return Err("Dispositivo WASAPI sin eventos".into());
+            }
+            continue;
+        }
+        last_event = std::time::Instant::now();
+        let render_signal = status.0 == WAIT_OBJECT_0.0 + 1;
+        // The event announces space for the *next* engine period. If
+        // capture is fractionally later, keep this request pending until
+        // its event arrives rather than immediately inserting silence.
+        let deadline_missed = started
+            && render_signal
+            && pending_render.is_some_and(|t| t.elapsed() >= render_period.mul_f64(0.75));
+        if deadline_missed {
+            m.underruns.fetch_add(1, Relaxed);
+            pending_render = None;
+        }
+        if started && render_signal && pending_render.is_none() {
+            pending_render = Some(last_event);
+        }
+        while capture.GetNextPacketSize().map_err(err)? > 0 {
+            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+            capture
+                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                .map_err(err)?;
+            if frames > input.capacity {
+                capture.ReleaseBuffer(frames).map_err(err)?;
+                return Err("Paquete WASAPI inválido".into());
+            }
+            if !first_packet && flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
+                m.capture_discontinuities.fetch_add(1, Relaxed);
+            }
+            first_packet = false;
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            if !silent && data.is_null() {
+                capture.ReleaseBuffer(frames).map_err(err)?;
+                return Err("Paquete WASAPI sin datos".into());
+            }
+            for i in 0..frames as usize {
+                let sample = if silent {
+                    0.
+                } else {
+                    let mut sum = 0.;
+                    for c in 0..input.channels {
+                        let v = std::ptr::read_unaligned(
+                            data.cast::<f32>().add(i * input.channels + c),
+                        );
+                        if v.is_finite() {
+                            sum += v.clamp(-1., 1.);
+                        }
+                    }
+                    sum / input.channels as f32
+                };
+                resampler.push(sample, |v| {
+                    if bridge.q.len() >= limit {
+                        bridge.q.pop_front();
+                        if settled {
+                            m.dropped.fetch_add(1, Relaxed);
+                            m.capture_dropped.fetch_add(1, Relaxed);
+                        } else {
+                            m.startup_trimmed.fetch_add(1, Relaxed);
+                        }
+                    }
+                    bridge.q.push_back(v);
+                    m.processed.fetch_add(1, Relaxed);
+                    power += v * v;
+                    peak = peak.max(v.abs());
+                    count += 1;
+                    if count == 2 * FRAME {
+                        let rms = (power / count as f32).sqrt();
+                        m.raw_rms.store(rms.to_bits(), Relaxed);
+                        m.filtered_rms.store(rms.to_bits(), Relaxed);
+                        let _ = visual.push((rms * 0.7 + peak * 0.3).clamp(0., 1.));
+                        power = 0.;
+                        peak = 0.;
+                        count = 0;
+                    }
+                });
+            }
+            m.frames.fetch_add(frames as u64, Relaxed);
+            capture.ReleaseBuffer(frames).map_err(err)?;
+        }
+        if !started && bridge.q.len() < target {
+            continue;
+        }
+        let padding = output.client.GetCurrentPadding().map_err(err)?;
+        m.endpoint_padding_us.store(
+            (padding as u64 * 1_000_000 / output.rate as u64) as u32,
+            Relaxed,
+        );
+        let frames = output
+            .period
+            .saturating_sub(padding)
+            .min(output.capacity.saturating_sub(padding));
+        if frames == 0 {
+            pending_render = None;
+            continue;
+        }
+        // The driver may block during Start while the capture endpoint continues
+        // producing data. Rebase once at the first live render opportunity.
+        if !started || !settled {
+            let mut stale = 0;
+            while bridge.q.len() > target {
+                bridge.q.pop_front();
+                stale += 1;
+            }
+            m.startup_trimmed.fetch_add(stale, Relaxed);
+        }
+        let drift =
+            ((bridge.q.len() as f64 - target as f64) / target as f64 * 0.002).clamp(-0.002, 0.002);
+        let nominal = RATE as f64 / output.rate as f64;
+        // Independent hardware clocks can differ by a few samples per period.
+        // Avoid consuming the last sample early solely due to rounding/drift;
+        // never conceal a large deficit by stretching the signal.
+        let available = (bridge.q.len() as f64 - bridge.phase).max(0.) / frames as f64;
+        if started && available < nominal * 0.99 && !deadline_missed {
+            continue;
+        }
+        m.output_queue.store(bridge.q.len() as u32, Relaxed);
+        let step = (nominal * (1. + drift)).min(available.max(nominal * 0.99));
+        let gain = f32::from_bits(m.gain.load(Relaxed));
+        let ptr = render.GetBuffer(frames).map_err(err)?;
+        if ptr.is_null() {
+            render
+                .ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                .map_err(err)?;
+            return Err("Salida WASAPI sin búfer".into());
+        }
+        let mut silence = 0u64;
+        for i in 0..frames as usize {
+            let v = match bridge.sample(step, gain) {
+                Some(x) => x,
+                None => {
+                    silence += 1;
+                    0.
+                }
+            };
+            for c in 0..output.channels {
+                std::ptr::write_unaligned(ptr.cast::<f32>().add(i * output.channels + c), v);
+            }
+        }
+        render.ReleaseBuffer(frames, 0).map_err(err)?;
+        pending_render = None;
+        if started {
+            settled = true;
+        }
+        m.endpoint_padding_us.store(
+            ((padding + frames) as u64 * 1_000_000 / output.rate as u64) as u32,
+            Relaxed,
+        );
+        m.output_frames.fetch_add(frames as u64, Relaxed);
+        m.output_silence.fetch_add(silence, Relaxed);
+        if silence > 0 && !deadline_missed {
+            m.underruns.fetch_add(1, Relaxed);
+        }
+        m.output_queue_after.store(bridge.q.len() as u32, Relaxed);
+        if !started {
+            output.client.Start().map_err(err)?;
+            tx.send(Ok(output.rate)).map_err(|e| e.to_string())?;
+            started = true;
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn bridge_direct_and_bounded() {
+    let mut b = Bridge::new();
+    b.gain = 1.;
+    b.q.extend([0.25, -0.5, 0.125]);
+    assert_eq!(b.sample(1., 1.), Some(0.25));
+    assert_eq!(b.sample(1., 1.), Some(-0.5));
+    assert_eq!(b.sample(1., 1.), Some(0.125));
+    assert_eq!(b.sample(1., 1.), None);
+}

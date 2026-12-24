@@ -37,6 +37,13 @@ pub struct Metrics {
     pub max_quantum: AtomicU32,
     pub low_latency: AtomicU32,
     pub independent_sources: AtomicU32,
+    pub capture_discontinuities: AtomicU64,
+    pub native_backend: AtomicU32,
+    pub mmcss: AtomicU32,
+    pub input_period_us: AtomicU32,
+    pub output_period_us: AtomicU32,
+    pub endpoint_latency_us: AtomicU32,
+    pub endpoint_padding_us: AtomicU32,
 }
 impl Metrics {
     pub fn set_gain(&self, v: f32) {
@@ -60,8 +67,9 @@ pub fn name(d: &Device) -> String {
 }
 
 pub struct Monitor {
-    _input: Stream,
-    _output: Stream,
+    _input: Option<Stream>,
+    _output: Option<Stream>,
+    _native: Option<crate::native_audio::Native>,
     pub metrics: Arc<Metrics>,
     pub history: HeapConsumer<f32>,
     pub rate: u32,
@@ -72,6 +80,24 @@ impl Monitor {
         output: Option<&Device>,
         gain: f32,
     ) -> Result<Self, String> {
+        if !std::env::args().any(|a| a == "--legacy-audio") {
+            let input_name = input.map(|d| d.name()).transpose();
+            let output_name = output.map(|d| d.name()).transpose();
+            if let (Ok(i), Ok(o)) = (input_name, output_name) {
+                if let Ok((native, metrics, history, rate)) =
+                    crate::native_audio::Native::start(i, o, gain)
+                {
+                    return Ok(Self {
+                        _input: None,
+                        _output: None,
+                        _native: Some(native),
+                        metrics,
+                        history,
+                        rate,
+                    });
+                }
+            }
+        }
         let host = cpal::default_host();
         let i = input
             .cloned()
@@ -113,8 +139,9 @@ impl Monitor {
         input.play().map_err(|e| e.to_string())?;
         output.play().map_err(|e| e.to_string())?;
         Ok(Self {
-            _input: input,
-            _output: output,
+            _input: Some(input),
+            _output: Some(output),
+            _native: None,
             metrics: m,
             history,
             rate: or,
@@ -210,6 +237,7 @@ fn render<T: SizedSample + FromSample<f32>>(
     let mut started = false;
     let mut primed = false;
     let mut callbacks = 0u32;
+    let mut local_extra = 0usize;
     let (mut prev, mut next, mut frac) = (0.0f32, 0.0f32, 0.0f64);
     let mut gain = 0.0f32;
     let err = m.clone();
@@ -234,7 +262,7 @@ fn render<T: SizedSample + FromSample<f32>>(
             let target = if output_clocked {
                 network_target.max(quantum + 4)
             } else {
-                local_target(period)
+                local_target(period) + local_extra
             };
             let limit = if output_clocked {
                 target * 3
@@ -304,6 +332,11 @@ fn render<T: SizedSample + FromSample<f32>>(
                 for v in frame {
                     *v = value;
                 }
+            }
+            if !output_clocked && misses > 0 {
+                // Compatibility path: grow the reserve only after starvation.
+                // Do not repeatedly re-prime an endpoint with an insufficient margin.
+                local_extra = (local_extra + (period / 2).max(4)).min(period * 2);
             }
             m.output_queue_after.store(q.len() as u32, Relaxed);
             m.output_frames
