@@ -85,21 +85,28 @@ impl Denoiser {
             } else {
                 0.16
             };
+        // Compute the expensive nonlinear gain only at frame boundaries.
+        // Linear interpolation avoids per-sample powf and abrupt gain changes.
+        let final_blend = target + (self.blend - target) * 0.998f32.powi(FRAME as i32);
+        let gate_start = previous
+            .max(0.012)
+            .powf(((self.blend - 0.5) * 2.).clamp(0., 1.));
+        let gate_end = self
+            .attenuation
+            .max(0.012)
+            .powf(((final_blend - 0.5) * 2.).clamp(0., 1.));
         for i in 0..FRAME {
             self.blend += (target - self.blend) * 0.002;
-            let attenuation =
-                previous + (self.attenuation - previous) * (i + 1) as f32 / FRAME as f32;
             let dry = self.dry[i] / 32767.0;
             // In dB space the strength control gives an even progression in suppression.
             let wet = self.wet[i] / 32767.0;
             // Preserve music and sustained notes at low/medium strengths; strong voice gating only near maximum.
-            let gate_strength = ((self.blend - 0.5) * 2.0).clamp(0.0, 1.0);
-            let gate = if gate_strength == 0.0 {
-                1.0
-            } else {
-                attenuation.max(0.012).powf(gate_strength)
-            };
-            let sample = (dry + (wet - dry) * self.blend) * gate;
+            let gate = gate_start + (gate_end - gate_start) * (i + 1) as f32 / FRAME as f32;
+            // RNNoise supplies voice confidence. Use more of its denoised signal
+            // during low-confidence frames without increasing the separate gate.
+            let wet_mix =
+                self.blend + self.blend * (1. - self.blend) * (1. - confidence.clamp(0., 1.));
+            let sample = (dry + (wet - dry) * wet_mix) * gate;
             emit(
                 dry,
                 if sample.is_finite() {
@@ -415,5 +422,175 @@ mod tests {
         let reduction = 10.0 * (out_energy / in_energy).log10();
         println!("synthetic noise: {reduction:.1} dB");
         assert!(reduction < -15.0);
+    }
+}
+
+#[cfg(test)]
+mod comparison {
+    use super::*;
+    use sonora::config::{NoiseSuppression, NoiseSuppressionLevel};
+    use sonora::{AudioProcessing, Config, StreamConfig};
+    #[test]
+    fn compare_existing_suppressors() {
+        let mut apm = AudioProcessing::builder()
+            .config(Config {
+                noise_suppression: Some(NoiseSuppression {
+                    level: NoiseSuppressionLevel::VeryHigh,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .capture_config(StreamConfig::new(48000, 1))
+            .render_config(StreamConfig::new(48000, 1))
+            .build();
+        let mut rn = Denoiser::new();
+        let mut rng = 27u32;
+        let (mut a, mut b, mut input) = (0f64, 0f64, 0f64);
+        let (mut rt, mut wt) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for f in 0..400 {
+            let mut src = [0f32; FRAME];
+            let mut out = [0f32; FRAME];
+            for x in &mut src {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = (rng as f64 / u32::MAX as f64 * 2. - 1.) as f32 * 0.025;
+            }
+            let begin = std::time::Instant::now();
+            apm.process_capture_f32(&[&src], &mut [&mut out]).unwrap();
+            wt += begin.elapsed();
+            if f >= 200 {
+                for (&x, &y) in src.iter().zip(out.iter()) {
+                    input += (x * x) as f64;
+                    b += (y * y) as f64;
+                }
+            }
+            let begin = std::time::Instant::now();
+            for x in src {
+                rn.push(x, 1., |_, y| {
+                    assert!(y.is_finite());
+                    if f >= 200 {
+                        a += (y * y) as f64;
+                    }
+                });
+            }
+            rt += begin.elapsed();
+        }
+        println!(
+            "RNNoise {:.1} dB, {:.3} ms/frame; WebRTC NS {:.1} dB, {:.3} ms/frame",
+            10. * (a / input).log10(),
+            rt.as_secs_f64() * 1000. / 400.,
+            10. * (b / input).log10(),
+            wt.as_secs_f64() * 1000. / 400.
+        );
+        assert!(a.is_finite() && b.is_finite() && a < input && b < input);
+    }
+    #[test]
+    fn voiced_signal_comparison() {
+        let mut apm = AudioProcessing::builder()
+            .config(Config {
+                noise_suppression: Some(NoiseSuppression {
+                    level: NoiseSuppressionLevel::VeryHigh,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .capture_config(StreamConfig::new(48000, 1))
+            .render_config(StreamConfig::new(48000, 1))
+            .build();
+        let mut rn = Denoiser::new();
+        let mut rng = 27u32;
+        let mut clean = Vec::new();
+        let mut noisy = Vec::new();
+        let mut r = Vec::new();
+        let mut w = Vec::new();
+        let mut phase = 0.0f64;
+        for f in 0..400 {
+            let mut src = [0f32; FRAME];
+            let mut out = [0f32; FRAME];
+            for (i, x) in src.iter_mut().enumerate() {
+                let t = (f * FRAME + i) as f64 / 48000.;
+                phase += std::f64::consts::TAU
+                    * (170. + 20. * (t * std::f64::consts::TAU * 0.8).sin())
+                    / 48000.;
+                let signal = if f < 100 {
+                    0.
+                } else {
+                    (0.085 * phase.sin()
+                        + 0.045 * (phase * 2.).sin()
+                        + 0.025 * (phase * 3.).sin()
+                        + 0.016 * (phase * 5.).sin()
+                        + 0.012 * (phase * 7.).sin()) as f32
+                };
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = signal + (rng as f64 / u32::MAX as f64 * 2. - 1.) as f32 * 0.055;
+                clean.push(signal);
+                noisy.push(*x);
+            }
+            apm.process_capture_f32(&[&src], &mut [&mut out]).unwrap();
+            w.extend(out);
+            for x in src {
+                rn.push(x, 0.65, |_, y| r.push(y));
+            }
+        }
+        fn measure(clean: &[f32], out: &[f32]) -> (usize, f64, f64) {
+            let start = 96000;
+            let end = clean.len() - 1440;
+            let mut best = (0, 0.0f64, 0.0f64);
+            let ce = clean[start..end]
+                .iter()
+                .map(|&x| (x * x) as f64)
+                .sum::<f64>();
+            for lag in 0..=1440 {
+                let mut dot = 0.;
+                let mut oe = 0.;
+                for i in (start..end).step_by(8) {
+                    let a = clean[i] as f64;
+                    let b = out[i + lag] as f64;
+                    dot += a * b;
+                    oe += b * b;
+                }
+                let score = dot.abs() / (oe.max(1e-20) * (ce / 8.)).sqrt();
+                if score > best.1 {
+                    best = (lag, score, dot / (ce / 8.));
+                }
+            }
+            let (lag, _, gain) = best;
+            let mut noise = 0.;
+            for i in start..end {
+                let error = out[i + lag] as f64 - clean[i] as f64 * gain;
+                noise += error * error;
+            }
+            (
+                lag,
+                20. * gain.abs().max(1e-10).log10(),
+                10. * ((ce * gain * gain) / noise.max(1e-20)).log10(),
+            )
+        }
+        println!(
+            "voiced synthetic baseline {:?}; RNNoise 65% {:?}; WebRTC VeryHigh {:?}",
+            measure(&clean, &noisy),
+            measure(&clean, &r),
+            measure(&clean, &w)
+        );
+        assert!(r.iter().chain(w.iter()).all(|x| x.is_finite()));
+    }
+    #[test]
+    fn moderate_noise_reduction_is_effective() {
+        let mut d = Denoiser::new();
+        let (mut rng, mut input, mut output) = (27u32, 0f64, 0f64);
+        for i in 0..RATE * 4 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = (rng as f64 / u32::MAX as f64 * 2. - 1.) as f32 * 0.025;
+            if i >= RATE * 2 {
+                input += (x * x) as f64;
+            }
+            d.push(x, 0.65, |_, y| {
+                if i >= RATE * 2 {
+                    output += (y * y) as f64;
+                }
+            });
+        }
+        let db = 10. * (output / input).log10();
+        println!("moderate noise reduction {db:.1} dB");
+        assert!(db < -10.);
     }
 }

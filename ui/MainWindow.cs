@@ -23,15 +23,23 @@ public sealed class MainWindow : Window
     readonly Wave wave=new();
     readonly Button settingsButton, micButton, qrButton, mixerButton, fullscreenButton;
     RectInt32 restoreBounds;
-    IntPtr restoreStyle;
-    bool fullscreen;
+    OverlappedPresenter? normalPresenter;
+    bool fullscreen,floating,wasMaximized;
+    bool inTick;
+    Button? hoveredButton;
+    [StructLayout(LayoutKind.Sequential)] struct CursorPoint{public int X,Y;}
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out CursorPoint p);
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref CursorPoint p);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(CursorPoint p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h,uint flags);
+    readonly SubclassProc nativeProc;
+    const uint TimerMessage=0x0113;
+    const nuint TimerId=0x4B52;
     readonly TextBlock metrics=new(){FontSize=11,HorizontalAlignment=HorizontalAlignment.Center,Visibility=Visibility.Collapsed};
     readonly UISettings system=new();
-    readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromMilliseconds(40)};
     readonly IntPtr hwnd;
     Snapshot snapshot=new();
     bool showMetrics,fast,closed,settingsOpen,mixerOpen;
-    int startupFrames;
     Flyout? settingsFlyout,mixerFlyout;
     ContentDialog? dialog;
     StackPanel? mixerCards;
@@ -42,6 +50,12 @@ public sealed class MainWindow : Window
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int n);
     [DllImport("user32.dll",EntryPoint="SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr(IntPtr hwnd,int n,IntPtr v);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int cx,int cy,uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)] delegate IntPtr SubclassProc(IntPtr h,uint msg,nuint w,IntPtr l,nuint id,nuint data);
+    [DllImport("comctl32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool SetWindowSubclass(IntPtr h,SubclassProc proc,nuint id,nuint data);
+    [DllImport("comctl32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool RemoveWindowSubclass(IntPtr h,SubclassProc proc,nuint id);
+    [DllImport("comctl32.dll")] static extern IntPtr DefSubclassProc(IntPtr h,uint msg,nuint w,IntPtr l);
+    [DllImport("user32.dll")] static extern nuint SetTimer(IntPtr h,nuint id,uint interval,IntPtr callback);
+    [DllImport("user32.dll")] static extern bool KillTimer(IntPtr h,nuint id);
     public MainWindow(){
         Title="Karaoke";
         var shell=new Grid();shell.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});shell.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
@@ -49,10 +63,11 @@ public sealed class MainWindow : Window
         ExtendsContentIntoTitleBar=true;SetTitleBar(titleBar);
         hwnd=WindowNative.GetWindowHandle(this);
         var app=AppWindow;
-        if(app.Presenter is OverlappedPresenter p){p.IsAlwaysOnTop=true;p.IsResizable=true;p.IsMaximizable=true;p.IsMinimizable=true;}
-        app.IsShownInSwitchers=false;
+        normalPresenter=app.Presenter as OverlappedPresenter;
+        if(normalPresenter is not null){normalPresenter.IsAlwaysOnTop=false;normalPresenter.IsResizable=true;normalPresenter.IsMaximizable=true;normalPresenter.IsMinimizable=true;}
+        app.IsShownInSwitchers=true;
+        nativeProc=NativeWindowProc;
         SystemBackdrop=new MicaBackdrop{Kind=Microsoft.UI.Composition.SystemBackdrops.MicaKind.Base};
-        EnsureFloating();
         CompactSize();
         root.Padding=new Thickness(22,8,22,19);
         root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
@@ -84,22 +99,31 @@ public sealed class MainWindow : Window
         root.KeyboardAccelerators.Add(f11);
         micButton.Click+=async(_,_)=>{var r=engine.PC(!snapshot.Pc);if(!r.Ok)await Error(r.Error);Refresh();};
         system.ColorValuesChanged+=ColorChanged;root.ActualThemeChanged+=(_,_)=>ApplyAccent();
-        root.Loaded+=(_,_)=>{EnsureFloating();CompactSize();ApplyAccent();Refresh();timer.Start();};
-        timer.Tick+=(_,_)=>{
-            if(!fullscreen&&AppWindow.Presenter.Kind==AppWindowPresenterKind.Overlapped){
-                bool changed=EnsureFloating();
-                if(startupFrames<30&&(changed||startupFrames==2))CompactSize();
-            }
-            startupFrames++;Refresh();
+        root.Loaded+=(_,_)=>{
+            ApplyAccent();Refresh();
+            if(!SetWindowSubclass(hwnd,nativeProc,TimerId,0)||SetTimer(hwnd,TimerId,20,IntPtr.Zero)==0)throw new InvalidOperationException("No se pudo iniciar el reloj de audio.");
         };
-        Closed+=(_,_)=>{closed=true;timer.Stop();system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
+        Closed+=(_,_)=>{closed=true;KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
     }
-    bool EnsureFloating(){
+    IntPtr NativeWindowProc(IntPtr h,uint msg,nuint w,IntPtr l,nuint id,nuint data){
+        // WM_TIMER is dispatched even in the Win32 modal move/resize loop.
+        if(msg==TimerMessage&&w==TimerId){
+            if(!closed&&!inTick){
+                inTick=true;
+                try{Refresh();}catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}finally{inTick=false;}
+            }
+            return IntPtr.Zero;
+        }
+        return DefSubclassProc(h,msg,w,l);
+    }
+    void ApplyFloating(){
+        if(fullscreen)return;
+        if(AppWindow.Presenter is OverlappedPresenter p)p.IsAlwaysOnTop=floating;
+        AppWindow.IsShownInSwitchers=!floating;
         long old=GetWindowLongPtr(hwnd,-20).ToInt64();
-        if((old&0x88)==0x88&&(old&0x40000)==0)return false;
-        SetWindowLongPtr(hwnd,-20,new IntPtr((old|0x80)&~0x40000L));
-        SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,0x0001|0x0002|0x0010|0x0020);
-        return true;
+        long next=floating?(old|0x80)&~0x40000L:(old&~0x80L)|0x40000L;
+        if(old!=next)SetWindowLongPtr(hwnd,-20,new IntPtr(next));
+        SetWindowPos(hwnd,new IntPtr(floating?-1:-2),0,0,0,0,0x0001|0x0002|0x0010|0x0020);
     }
     void CompactSize(){
         var scale=Math.Max(1.0,GetDpiForWindow(hwnd)/96.0);
@@ -110,8 +134,23 @@ public sealed class MainWindow : Window
     static Button IconButton(string glyph,string name,double size,double iconSize){
         var b=new Button{Width=size,Height=size,Padding=new Thickness(0),CornerRadius=new CornerRadius(8),HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,
             Content=new FontIcon{FontFamily=new FontFamily("Segoe Fluent Icons"),Glyph=glyph,FontSize=iconSize}};
+        if(Application.Current.Resources.TryGetValue("SubtleButtonStyle",out var style)&&style is Style subtle)b.Style=subtle;
+        b.BorderThickness=new Thickness(0);
+        ConfigureIconBrushes(b);
+        b.ActualThemeChanged+=(_,_)=>ConfigureIconBrushes(b);
         AutomationProperties.SetName(b,name);ToolTipService.SetToolTip(b,name);
         return b;
+    }
+    static SolidColorBrush IconFill(Button b,byte alpha){
+        byte value=b.ActualTheme==ElementTheme.Light?(byte)0:(byte)255;
+        return new SolidColorBrush(Color.FromArgb(alpha,value,value,value));
+    }
+    static void ConfigureIconBrushes(Button b){
+        foreach(var key in new[]{"SubtleButtonBackgroundDisabled","SubtleButtonBorderBrush","SubtleButtonBorderBrushPointerOver","SubtleButtonBorderBrushPressed"})b.Resources[key]=new SolidColorBrush(Colors.Transparent);
+        b.Resources["SubtleButtonBackground"]=IconFill(b,b.Width==64?(byte)32:(byte)0);
+        b.Resources["SubtleButtonBackgroundPointerOver"]=IconFill(b,b.Width==64?(byte)54:(byte)26);
+        b.Resources["SubtleButtonBackgroundPressed"]=IconFill(b,b.Width==64?(byte)70:(byte)38);
+        if(b.Tag is not true)b.Background=IconFill(b,b.Width==64?(byte)32:(byte)0);
     }
     void ColorChanged(UISettings sender,object args){DispatcherQueue.TryEnqueue(ApplyAccent);}
     void ApplyAccent(){
@@ -122,27 +161,55 @@ public sealed class MainWindow : Window
         var neutral=root.ActualTheme==ElementTheme.Light?Colors.DimGray:Colors.LightGray;
         wave.SetAccent(accent,neutral);
         StyleButtons();
+        ApplyHover(hoveredButton,true);
     }
     void StyleButtons(){
         // Native WinUI button styles retain system theme hover/pressed/focus resources.
+        micButton.Tag=snapshot.Pc;
+        if(snapshot.Pc)micButton.ClearValue(Control.BackgroundProperty);else micButton.Background=IconFill(micButton,32);
         if(snapshot.Pc&&Application.Current.Resources.TryGetValue("AccentButtonStyle",out var value)&&value is Style st)micButton.Style=st;
+        else if(Application.Current.Resources.TryGetValue("SubtleButtonStyle",out var subtle)&&subtle is Style ss)micButton.Style=ss;
         else micButton.ClearValue(FrameworkElement.StyleProperty);
         micButton.Width=64;micButton.Height=64;micButton.CornerRadius=new CornerRadius(32);micButton.Padding=new Thickness(0);
         AutomationProperties.SetName(micButton,snapshot.Pc?"Apagar micrófono de PC":"Activar micrófono de PC");
         ToolTipService.SetToolTip(micButton,snapshot.Pc?"Apagar micrófono":"Activar micrófono");
         qrButton.Opacity=snapshot.Lan?1:.82;
+        ApplyHover(hoveredButton,true);
+    }
+    void ApplyHover(Button? next,bool force=false){
+        if(!force&&next==hoveredButton)return;
+        hoveredButton=next;
+        foreach(var b in new[]{settingsButton,qrButton,micButton,fullscreenButton,mixerButton}){
+            if(b==micButton&&snapshot.Pc){
+                if(b==next)b.Background=new SolidColorBrush(system.GetColorValue(root.ActualTheme==ElementTheme.Light?UIColorType.AccentDark1:UIColorType.AccentLight1));
+                else b.ClearValue(Control.BackgroundProperty);
+            }else b.Background=IconFill(b,b==micButton?(b==next?(byte)54:(byte)32):(b==next?(byte)26:(byte)0));
+        }
+    }
+    void UpdateHover(){
+        Button? next=null;
+        if(dialog==null&&!settingsOpen&&!mixerOpen&&GetCursorPos(out var pt)&&GetAncestor(WindowFromPoint(pt),2)==hwnd&&ScreenToClient(hwnd,ref pt)){
+            double dpi=GetDpiForWindow(hwnd)/96.0;
+            var p=new Windows.Foundation.Point(pt.X/dpi,pt.Y/dpi);
+            foreach(var b in new[]{settingsButton,qrButton,micButton,fullscreenButton,mixerButton}){
+                var r=b.TransformToVisual((UIElement)Content).TransformBounds(new Windows.Foundation.Rect(0,0,b.ActualWidth,b.ActualHeight));
+                if(r.Contains(p)){next=b;break;}
+            }
+        }
+        ApplyHover(next);
     }
     void Refresh(){
         if(closed)return;
-        var old=snapshot.Pc;
+        var old=snapshot.Pc;var oldLan=snapshot.Lan;
         snapshot=engine.Snapshot();wave.Feed(snapshot.Wave,snapshot.Pc||snapshot.Lan);
-        if(old!=snapshot.Pc)StyleButtons();
+        if(old!=snapshot.Pc||oldLan!=snapshot.Lan)StyleButtons();
         if(snapshot.Error){engine.PC(false);engine.LAN(false);snapshot=engine.Snapshot();StyleButtons();_ = Error("El dispositivo de audio dejó de responder.");}
         if(showMetrics){
             var m=snapshot.Metrics;
             metrics.Text=snapshot.Lan?$"LAN {m.GetValueOrDefault("jitter")} ms  ·  Salida {m.GetValueOrDefault("output")} ms  ·  Pérdidas {m.GetValueOrDefault("missing")}":snapshot.Pc?"Micrófono de PC · WASAPI":"Sin entradas activas";
         }
         if(mixerOpen&&mixerCards!=null)RefreshMixer();
+        UpdateHover();
     }
     async Task Error(string? message){
         if(dialog!=null||closed)return;
@@ -167,30 +234,34 @@ public sealed class MainWindow : Window
         metricSwitch.Toggled+=(_,_)=>{showMetrics=metricSwitch.IsOn;metrics.Visibility=showMetrics?Visibility.Visible:Visibility.Collapsed;Refresh();};panel.Children.Add(metricSwitch);
         var latency=new ToggleSwitch{Header="Baja latencia Wi-Fi",IsOn=fast,OnContent="",OffContent=""};
         latency.Toggled+=(_,_)=>{fast=latency.IsOn;engine.Fast(fast);};panel.Children.Add(latency);
+        var floatingSwitch=new ToggleSwitch{Header="Ventana flotante",IsOn=floating,OnContent="",OffContent=""};
+        floatingSwitch.Toggled+=(_,_)=>{floating=floatingSwitch.IsOn;ApplyFloating();};panel.Children.Add(floatingSwitch);
         settingsFlyout=FlyoutFor(panel);settingsOpen=true;settingsFlyout.Closed+=(_,_)=>settingsOpen=false;settingsFlyout.ShowAt(settingsButton);
     }
     void ToggleFullscreen(){
         settingsFlyout?.Hide();mixerFlyout?.Hide();
-        // Keep the floating HWND and its native WinUI content. A borderless
-        // monitor-sized window avoids a conflicting presenter transition.
         if(fullscreen){
-            SetWindowLongPtr(hwnd,-16,restoreStyle);
+            AppWindow.SetPresenter(normalPresenter??OverlappedPresenter.Create());
+            fullscreen=false;
             titleBar.Visibility=Visibility.Visible;
             ExtendsContentIntoTitleBar=true;SetTitleBar(titleBar);
-            SetWindowPos(hwnd,new IntPtr(-1),restoreBounds.X,restoreBounds.Y,restoreBounds.Width,restoreBounds.Height,0x0020);
-            fullscreen=false;EnsureFloating();ApplyAccent();
+            ApplyFloating();
+            if(wasMaximized&&AppWindow.Presenter is OverlappedPresenter max)max.Maximize();
+            else if(restoreBounds.Width>0)AppWindow.MoveAndResize(restoreBounds);
+            ApplyAccent();
         }else{
             var pos=AppWindow.Position;var size=AppWindow.Size;
             restoreBounds=new RectInt32(pos.X,pos.Y,size.Width,size.Height);
-            restoreStyle=GetWindowLongPtr(hwnd,-16);
-            var bounds=DisplayArea.GetFromWindowId(AppWindow.Id,DisplayAreaFallback.Primary).OuterBounds;
+            normalPresenter=AppWindow.Presenter as OverlappedPresenter;
+            wasMaximized=normalPresenter?.State==OverlappedPresenterState.Maximized;
+            // Native FullScreenPresenter requires a normal HWND (not WS_EX_TOOLWINDOW).
+            if(normalPresenter!=null)normalPresenter.IsAlwaysOnTop=false;
+            AppWindow.IsShownInSwitchers=true;
+            long style=GetWindowLongPtr(hwnd,-20).ToInt64();
+            SetWindowLongPtr(hwnd,-20,new IntPtr((style&~0x80L)|0x40000L));
             fullscreen=true;
             titleBar.Visibility=Visibility.Collapsed;
-            ExtendsContentIntoTitleBar=false;
-            // WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU.
-            long style=restoreStyle.ToInt64()&~0x00CF0000L;
-            SetWindowLongPtr(hwnd,-16,new IntPtr(style));
-            SetWindowPos(hwnd,new IntPtr(-1),bounds.X,bounds.Y,bounds.Width,bounds.Height,0x0020);
+            AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         }
         ((FontIcon)fullscreenButton.Content).Glyph=fullscreen?"\uE73F":"\uE740";
         var name=fullscreen?"Salir de pantalla completa":"Pantalla completa";

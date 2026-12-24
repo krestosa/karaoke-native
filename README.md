@@ -1,4 +1,4 @@
-# Karaoke Native 0.12
+# Karaoke Native 0.14
 
 Monitor de micrófonos para Windows 11 x64. La interfaz distribuida usa WinUI 3 real (Windows App SDK 1.8, .NET 8) y una biblioteca Rust con WASAPI, RNNoise y servidor LAN. Karaoke.exe es un único archivo distribuible autocontenido: el runtime se extrae automáticamente al primer arranque, sin instalador.
 
@@ -54,3 +54,13 @@ Los IDs de fuentes Wi-Fi son únicos por sesión y las entradas se eliminan al d
 ## Interfaz 0.12
 
 El mezclador presenta dos sliders por fuente: volumen y cancelación. Cancelación establece un umbral RMS real de -60 a 0 dBFS y, de forma monotónica, la intensidad de RNNoise mediante 1-(1-v)^3. El extremo izquierdo desactiva ambos filtros; el extremo derecho puede cerrar incluso la voz. El nivel de entrada y el filtrado se muestran en dos medidores de solo lectura, con la misma escala de dBFS. No se integra Krisp: su SDK exige licencia comercial. QR y ajustes a la izquierda; pantalla completa y mezclador a la derecha. El botón de pantalla completa alterna la presentación y restaura el tamaño anterior; F11 también permite alternar.
+
+## Ventana y visualizador 0.13
+
+Ventana normal por defecto, con barra de tareas y selector de aplicaciones. El switch Ventana flotante activa topmost y el estilo de herramienta para el compositor; al desactivarlo retorna al modo normal. Pantalla completa usa FullScreenPresenter de Windows App SDK, con restauración de la presentación, posición, tamaño y flotación previos. Los controles de iconos usan el estilo sutil de WinUI con fondos transparentes y recursos de hover dependientes del tema. El visualizador utiliza SpriteVisual y animaciones de Windows Composition; no ejecuta un render XAML por fotograma. WM_TIMER mantiene las actualizaciones de audio/visualización durante el bucle modal de movimiento de Win32. No cambia el procesamiento de audio ni el protocolo web.
+
+## Visualizador y supresión 0.14
+
+La onda es un único trazo conectado con historial circular persistente; mover o redimensionar no reinicia el historial. La traslación de la curva usa Composition, y el dibujo siempre cubre ambos bordes del área recortada. El botón central mantiene fondo circular gris en reposo, gris más claro al pasar el cursor y el acento del sistema al activar. Los cuatro botones secundarios mantienen fondo transparente en reposo. Se conserva la ventana normal por defecto y el switch de flotación.
+
+RNNoise sigue siendo el filtro distribuido. Se interpola la ganancia del postfiltro entre extremos de cada bloque en vez de calcular powf por cada muestra, y se incrementa moderadamente la proporción filtrada en ventanas de baja confianza de voz, sin añadir bloques de retardo. Sonora 0.3.0 (WebRTC NS) es solo dependencia de pruebas. Comparación sintética de 4 s: ruido blanco, RNNoise al máximo -40.6 dB y WebRTC VeryHigh -23.1 dB; tiempo promedio aproximado por bloque de 10 ms, 0.031-0.033 ms y 0.015-0.016 ms respectivamente en la PC de desarrollo. RNNoise a intensidad interna 65%: -15.3 dB en ruido blanco y -0.98 dB de ganancia de una señal armónica sintética modulada, contra -22 dB con WebRTC VeryHigh. No son mediciones de canto real ni garantías para cualquier ruido; los niveles de intensidad de ambos algoritmos no son equivalentes. El umbral exacto de silencio sigue activo y el slider cero conserva bypass directo. No se encadenan dos filtros ni se agrega AEC sin una referencia de reproducción.
