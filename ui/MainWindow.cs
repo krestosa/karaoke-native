@@ -25,7 +25,10 @@ public sealed class MainWindow : Window
     RectInt32 restoreBounds;
     OverlappedPresenter? normalPresenter;
     bool fullscreen,floating,wasMaximized;
-    bool inTick;
+    bool inTick,moving;
+    readonly float[] waveSamples=new float[512];
+    long lastWaveTick,lastUiTick;
+    const uint EnterSizeMove=0x0231,ExitSizeMove=0x0232,MovingMessage=0x0216,SizingMessage=0x0214;
     Button? hoveredButton;
     [StructLayout(LayoutKind.Sequential)] struct CursorPoint{public int X,Y;}
     [DllImport("user32.dll")] static extern bool GetCursorPos(out CursorPoint p);
@@ -106,23 +109,40 @@ public sealed class MainWindow : Window
         Closed+=(_,_)=>{closed=true;KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
     }
     IntPtr NativeWindowProc(IntPtr h,uint msg,nuint w,IntPtr l,nuint id,nuint data){
-        // WM_TIMER is dispatched even in the Win32 modal move/resize loop.
-        if(msg==TimerMessage&&w==TimerId){
+        if(msg==EnterSizeMove)moving=true;
+        if(msg==ExitSizeMove)moving=false;
+        bool timer=msg==TimerMessage&&w==TimerId;
+        if(timer||msg==MovingMessage||msg==SizingMessage||msg==ExitSizeMove){
             if(!closed&&!inTick){
                 inTick=true;
-                try{Refresh();}catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}finally{inTick=false;}
+                try{
+                    long now=System.Diagnostics.Stopwatch.GetTimestamp();
+                    double elapsed=(now-lastWaveTick)*1000.0/System.Diagnostics.Stopwatch.Frequency;
+                    if(elapsed>=12){
+                        lastWaveTick=now;
+                        wave.Feed(waveSamples,engine.Wave(waveSamples),snapshot.Pc||snapshot.Lan,moving);
+                    }
+                    // Never do JSON serialization, mixer updates or pointer hit
+                    // testing inside the modal drag loop.
+                    if(!moving&&(now-lastUiTick)*1000.0/System.Diagnostics.Stopwatch.Frequency>=100){
+                        lastUiTick=now;Refresh();
+                    }
+                }catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}finally{inTick=false;}
             }
-            return IntPtr.Zero;
+            if(timer)return IntPtr.Zero;
         }
         return DefSubclassProc(h,msg,w,l);
     }
     void ApplyFloating(){
-        if(fullscreen)return;
-        if(AppWindow.Presenter is OverlappedPresenter p)p.IsAlwaysOnTop=floating;
-        AppWindow.IsShownInSwitchers=!floating;
-        long old=GetWindowLongPtr(hwnd,-20).ToInt64();
-        long next=floating?(old|0x80)&~0x40000L:(old&~0x80L)|0x40000L;
-        if(old!=next)SetWindowLongPtr(hwnd,-20,new IntPtr(next));
+        if(!fullscreen){
+            if(AppWindow.Presenter is OverlappedPresenter p)p.IsAlwaysOnTop=floating;
+            AppWindow.IsShownInSwitchers=!floating;
+            long old=GetWindowLongPtr(hwnd,-20).ToInt64();
+            long next=floating?(old|0x80)&~0x40000L:(old&~0x80L)|0x40000L;
+            if(old!=next)SetWindowLongPtr(hwnd,-20,new IntPtr(next));
+        }
+        // FullScreenPresenter uses a normal HWND, but topmost is an independent
+        // z-order policy. Keep the same user preference in both modes.
         SetWindowPos(hwnd,new IntPtr(floating?-1:-2),0,0,0,0,0x0001|0x0002|0x0010|0x0020);
     }
     void CompactSize(){
@@ -201,7 +221,7 @@ public sealed class MainWindow : Window
     void Refresh(){
         if(closed)return;
         var old=snapshot.Pc;var oldLan=snapshot.Lan;
-        snapshot=engine.Snapshot();wave.Feed(snapshot.Wave,snapshot.Pc||snapshot.Lan);
+        snapshot=engine.Snapshot();
         if(old!=snapshot.Pc||oldLan!=snapshot.Lan)StyleButtons();
         if(snapshot.Error){engine.PC(false);engine.LAN(false);snapshot=engine.Snapshot();StyleButtons();_ = Error("El dispositivo de audio dejó de responder.");}
         if(showMetrics){
@@ -262,6 +282,7 @@ public sealed class MainWindow : Window
             fullscreen=true;
             titleBar.Visibility=Visibility.Collapsed;
             AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+            ApplyFloating();
         }
         ((FontIcon)fullscreenButton.Content).Glyph=fullscreen?"\uE73F":"\uE740";
         var name=fullscreen?"Salir de pantalla completa":"Pantalla completa";

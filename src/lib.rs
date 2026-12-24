@@ -66,24 +66,35 @@ impl Engine {
         self.lan = Some(l);
         Ok(())
     }
-    fn snapshot(&mut self) -> Value {
-        let mut wave = Vec::new();
+    fn wave(&mut self, out: &mut [f32]) -> usize {
+        let mut count = 0;
         if let Some(m) = &mut self.monitor {
-            while let Some(v) = m.history.pop() {
-                wave.push(v);
+            while count < out.len() {
+                let Some(v) = m.history.pop() else {
+                    break;
+                };
+                out[count] = v;
+                count += 1;
             }
         }
         if let Some(l) = &mut self.lan {
             let mut i = 0;
-            while let Some(v) = l.history.pop() {
-                if i < wave.len() {
-                    wave[i] = wave[i].max(v);
+            while i < out.len() {
+                let Some(v) = l.history.pop() else {
+                    break;
+                };
+                if i < count {
+                    out[i] = out[i].max(v);
                 } else {
-                    wave.push(v);
+                    out[i] = v;
+                    count += 1;
                 }
                 i += 1;
             }
         }
+        count
+    }
+    fn snapshot(&mut self) -> Value {
         let mut sources = vec![
             json!({"id":0,"name":"Micrófono PC","active":self.monitor.is_some(),"gain":self.gain,"noise":self.noise,"threshold":self.threshold,"raw":self.monitor.as_ref().map_or(0.,|m|level(&m.metrics,true)),"filtered":self.monitor.as_ref().map_or(0.,|m|level(&m.metrics,false))}),
         ];
@@ -98,7 +109,7 @@ impl Engine {
             let m = &l.output.metrics;
             metrics = json!({"jitter":m.jitter_frames.load(Relaxed)*10,"output":m.output_queue.load(Relaxed)*1000/48000,"missing":m.missing.load(Relaxed)+m.late.load(Relaxed),"underruns":m.underruns.load(Relaxed)});
         }
-        json!({"sources":sources,"pc":self.monitor.is_some(),"lan":self.lan.is_some(),"wave":wave,"metrics":metrics,"error":self.monitor.as_ref().is_some_and(|m|m.metrics.errors.load(Relaxed)>0)||self.lan.as_ref().is_some_and(|l|l.output.metrics.errors.load(Relaxed)>0)})
+        json!({"sources":sources,"pc":self.monitor.is_some(),"lan":self.lan.is_some(),"metrics":metrics,"error":self.monitor.as_ref().is_some_and(|m|m.metrics.errors.load(Relaxed)>0)||self.lan.as_ref().is_some_and(|l|l.output.metrics.errors.load(Relaxed)>0)})
     }
     fn controls(&mut self, id: u64, gain: f32, threshold: f32) -> Result<(), String> {
         if ![gain, threshold]
@@ -179,6 +190,14 @@ pub unsafe extern "C" fn karaoke_string_free(p: *mut c_char) {
     if !p.is_null() {
         drop(CString::from_raw(p));
     }
+}
+// Caller owns the bounded output array; no JSON, allocation or mutex on this path.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_wave(p: *mut Engine, out: *mut f32, len: usize) -> usize {
+    if p.is_null() || out.is_null() || len == 0 {
+        return 0;
+    }
+    (&mut *p).wave(std::slice::from_raw_parts_mut(out, len.min(512)))
 }
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_snapshot(p: *mut Engine) -> *mut c_char {

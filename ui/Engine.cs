@@ -18,6 +18,8 @@ internal sealed class Engine : IDisposable
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_qr(IntPtr p);
     static readonly JsonSerializerOptions Json = new(){PropertyNameCaseInsensitive=true};
     static T Read<T>(IntPtr p){try{return JsonSerializer.Deserialize<T>(Marshal.PtrToStringUTF8(p)!,Json)!;}finally{karaoke_string_free(p);}}
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern nuint karaoke_wave(IntPtr p,[Out] float[] output,nuint length);
+    public int Wave(float[] output)=>(int)karaoke_wave(handle,output,(nuint)output.Length);
     public Snapshot Snapshot()=>Read<Snapshot>(karaoke_snapshot(handle));
     public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
     public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
@@ -38,7 +40,7 @@ internal sealed class Mic
 internal sealed class Snapshot
 {
     public Mic[] Sources{get;set;}=[];public bool Pc{get;set;}public bool Lan{get;set;}
-    public float[] Wave{get;set;}=[];public Dictionary<string,ulong> Metrics{get;set;}=new();public bool Error{get;set;}
+    public Dictionary<string,ulong> Metrics{get;set;}=new();public bool Error{get;set;}
 }
 internal sealed class Devices { public string[] Inputs{get;set;}=[];public string[] Outputs{get;set;}=[];public int Input{get;set;}public int Output{get;set;} }
 internal sealed class Qr {public int Size{get;set;}public string Bits{get;set;}="";public string Url{get;set;}="";public string? Error{get;set;}}

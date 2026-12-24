@@ -1,80 +1,121 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
-using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Shapes;
 using Microsoft.UI.Composition;
 using Microsoft.UI;
 using Windows.UI;
-using Windows.Foundation;
 using System.Diagnostics;
+using System.Numerics;
 namespace Karaoke;
 
-// A single connected stroke with a persistent, bounded sample history.
-// Window moves never clear it. Resizing only changes the projection.
+// A fixed lattice of recycled bars, all driven by one compositor clock.
+// No animation is restarted when a sample arrives or a window is moved.
 internal sealed class Wave : Canvas
 {
     const double Period=.020, Edge=12;
     const int Capacity=512;
     readonly float[] history=new float[Capacity];
-    readonly Queue<float> incoming=new();
+    readonly Queue<float> incoming=new(Capacity);
     readonly Stopwatch clock=Stopwatch.StartNew();
-    readonly Polyline trace=new(){StrokeThickness=1.5,StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,IsHitTestVisible=false};
-    readonly SolidColorBrush brush=new(Colors.Gray);
-    long step;int head;
+    readonly List<SpriteVisual> bars=new();
+    ContainerVisual? layer;
+    Compositor? compositor;
+    CompositionPropertySet? phase;
+    CompositionColorBrush? accentBrush,idleBrush;
+    Color accent=Colors.White,neutral=Colors.Gray;
+    double width,height,pitch;
+    long step,originStep;
+    int head,count;
     float envelope,last;
     bool active;
-    Color accent=Colors.White,neutral=Colors.Gray;
+    Windows.Foundation.IAsyncAction? pendingCommit;
     public Wave(){
         IsHitTestVisible=false;
-        trace.Stroke=brush;Children.Add(trace);
-        Loaded+=(_,_)=>Draw();
-        SizeChanged+=(_,_)=>Draw();
+        Loaded+=(_,_)=>Initialize();
+        SizeChanged+=(_,_)=>Resize();
+        Unloaded+=(_,_)=>{phase?.StopAnimation("Phase");ElementCompositionPreview.SetElementChildVisual(this,null);bars.Clear();layer=null;phase=null;compositor=null;width=height=0;};
     }
-    public void SetAccent(Color c,Color n){accent=c;neutral=n;UpdateColor();}
-    void UpdateColor(){
-        var c=active?accent:neutral;
-        brush.Color=Color.FromArgb((byte)(active?225:92),c.R,c.G,c.B);
+    void Initialize(){
+        if(layer!=null)return;
+        compositor=ElementCompositionPreview.GetElementVisual(this).Compositor;
+        layer=compositor.CreateContainerVisual();
+        accentBrush=compositor.CreateColorBrush(accent);idleBrush=compositor.CreateColorBrush(neutral);
+        ElementCompositionPreview.SetElementChildVisual(this,layer);
+        Resize();
     }
-    public void Feed(float[] values,bool running){
-        if(active!=running){active=running;UpdateColor();}
+    public void SetAccent(Color c,Color n){accent=c;neutral=n;if(accentBrush!=null)accentBrush.Color=c;if(idleBrush!=null)idleBrush.Color=n;}
+    void Resize(){
+        if(layer==null||compositor==null||ActualWidth<2*Edge||ActualHeight<1)return;
+        if(Math.Abs(width-ActualWidth)<.5&&Math.Abs(height-ActualHeight)<.5)return;
+        bool rebuild=Math.Abs(width-ActualWidth)>=.5||bars.Count==0;
+        width=ActualWidth;height=ActualHeight;
+        layer.Size=new Vector2((float)width,(float)height);
+        layer.Clip=compositor.CreateInsetClip((float)Edge,0,(float)Edge,0);
+        if(!rebuild){
+            for(int i=0;i<count;i++)SetHeight(bars[i],bars[i].Properties.TryGetScalar("Level",out float level)==CompositionGetValueStatus.Succeeded?level:0);
+            return;
+        }
+        pitch=Math.Max(4.5,(width-2*Edge)/(Capacity-5));
+        count=Math.Min(Capacity,(int)Math.Ceiling((width-2*Edge)/pitch)+4);
+        phase?.StopAnimation("Phase");
+        layer.Children.RemoveAll();bars.Clear();
+        phase=compositor.CreatePropertySet();
+        phase.InsertScalar("Phase",0);
+        originStep=step;
+        // The wrap is entirely outside the visible interval. Positions always
+        // differ by exactly one pitch, even when the dispatcher stalls.
+        for(int i=0;i<count;i++){
+            var v=compositor.CreateSpriteVisual();
+            v.Properties.InsertScalar("Level",0);
+            SetHeight(v,history[(head-Math.Max(0,i-2)+Capacity)%Capacity]);
+            var expression=compositor.CreateExpressionAnimation("Vector3(right - pitch * Mod(index + timeline.Phase, count), bar.Y, 0)");
+            expression.SetScalarParameter("right",(float)(width-Edge+pitch*2));
+            expression.SetScalarParameter("pitch",(float)pitch);
+            expression.SetScalarParameter("index",i);
+            expression.SetScalarParameter("count",count);
+            expression.SetReferenceParameter("timeline",phase);
+            expression.SetReferenceParameter("bar",v.Properties);
+            v.StartAnimation("Offset",expression);
+            bars.Add(v);layer.Children.InsertAtTop(v);
+        }
+        var motion=compositor.CreateScalarKeyFrameAnimation();
+        motion.Duration=TimeSpan.FromSeconds(count*Period);
+        motion.IterationBehavior=AnimationIterationBehavior.Forever;
+        var linear=compositor.CreateLinearEasingFunction();
+        motion.InsertKeyFrame(0,0,linear);motion.InsertKeyFrame(1,count,linear);
+        phase.StartAnimation("Phase",motion);
+    }
+    void SetHeight(SpriteVisual v,float amp){
+        v.Properties.InsertScalar("Level",amp);
+        float h=(float)(2+Math.Pow(amp,1.65)*Math.Min(105,Math.Max(0,height-18)));
+        v.Size=new Vector2(2.2f,h);
+        v.Properties.InsertScalar("Y",(float)((height-h)/2));
+        v.Brush=amp>.025?accentBrush:idleBrush;
+        v.Opacity=amp>.025?.95f:.32f;
+    }
+    public void Feed(float[] values,int length,bool running,bool moving){
+        active=running;
         if(!running)incoming.Clear();
-        else foreach(float v in values){if(incoming.Count>=Capacity)incoming.Dequeue();incoming.Enqueue(Math.Clamp(v,0,1));}
+        else for(int i=0;i<length;i++){if(incoming.Count==Capacity)incoming.Dequeue();incoming.Enqueue(Math.Clamp(values[i],0,1));}
         long next=(long)(clock.Elapsed.TotalSeconds/Period);
         if(next<=step)return;
         if(next-step>Capacity)step=next-Capacity;
+        // Keep samples aligned with the newest timeline interval, not a growing
+        // queue of stale levels after a long drag.
+        while(incoming.Count>Math.Max(4,next-step+2))incoming.Dequeue();
         while(step<next){
-            float value=active?(incoming.Count>0?incoming.Dequeue():last*.88f):0;
-            last=value;float amp=value<=.001f?0:Math.Clamp((20*MathF.Log10(value)+60)/60,0,1);
+            float input=active?(incoming.Count>0?incoming.Dequeue():last*.88f):0;
+            last=input;float amp=input<=.001f?0:Math.Clamp((20*MathF.Log10(input)+60)/60,0,1);
             envelope+=(amp-envelope)*(amp>envelope?.65f:.38f);
             head=(head+1)%Capacity;history[head]=envelope;step++;
+            if(bars.Count>0){
+                int slot=(int)((count-(step-originStep)%count)%count);
+                SetHeight(bars[slot],envelope);
+            }
         }
-        Draw();
-    }
-    void Draw(){
-        double w=ActualWidth,h=ActualHeight;
-        if(w<=2*Edge||h<2)return;
-        double pitch=Math.Max(4.5,(w-2*Edge)/(Capacity-4)),mid=h/2;
-        int count=Math.Min(Capacity-2,(int)Math.Ceiling((w-2*Edge)/pitch)+2);
-        double amplitude=Math.Min(52,Math.Max(0,h/2-12));
-        // Extra points outside both clip edges prevent gaps when the compositor
-        // translates the entire stroke. A stalled UI retains a complete trace.
-        var points=new PointCollection();
-        for(int i=count-1;i>=-1;i--){
-            int index=(head-Math.Max(0,i)+Capacity)%Capacity;
-            double value=Math.Pow(history[index],1.65)*amplitude;
-            double sign=((step-Math.Max(0,i))&1)==0?1:-1;
-            points.Add(new Point(w-Edge-i*pitch,mid+sign*value));
-        }
-        trace.Points=points;
-        Clip=new RectangleGeometry{Rect=new Rect(Edge,0,w-2*Edge,h)};
-        ElementCompositionPreview.SetIsTranslationEnabled(trace,true);
-        var visual=ElementCompositionPreview.GetElementVisual(trace);
-        var animation=visual.Compositor.CreateScalarKeyFrameAnimation();
-        animation.Duration=TimeSpan.FromSeconds(Period);
-        var linear=visual.Compositor.CreateLinearEasingFunction();
-        animation.InsertKeyFrame(0,0,linear);
-        animation.InsertKeyFrame(1,(float)-pitch,linear);
-        visual.StartAnimation("Translation.X",animation);
+        // Ask for a composition commit during Win32's nested move/resize loop;
+        // at most one async commit is outstanding.
+        if(moving&&compositor!=null&&(pendingCommit==null||pendingCommit.Status!=Windows.Foundation.AsyncStatus.Started))
+            pendingCommit=compositor.RequestCommitAsync();
     }
 }
