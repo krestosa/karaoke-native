@@ -93,7 +93,6 @@ impl Source {
     fn new(m: &Metrics) -> Self {
         let metrics = Metrics::default();
         metrics.set_gain(0.2);
-        metrics.noise.store(m.noise.load(Relaxed), Relaxed);
         metrics.threshold.store(m.threshold.load(Relaxed), Relaxed);
         Self {
             metrics,
@@ -210,7 +209,6 @@ impl Peer {
     }
     fn tick(
         &mut self,
-        strength: f32,
         threshold: f32,
         raw: &mut [f32; FRAME],
         filtered: &mut [f32; FRAME],
@@ -285,7 +283,7 @@ impl Peer {
                 .unwrap_or_else(|| previous * (1.0 - (n as f32 / 64.0)).max(0.0));
             self.last_sample = s;
             self.resample.push(s, |x| {
-                self.denoise.gated(x, strength, threshold, |a, b| {
+                self.denoise.gated(x, threshold, |a, b| {
                     if k < FRAME {
                         raw[k] += a;
                         filtered[k] += b;
@@ -364,7 +362,6 @@ fn network(
         let quantum = m.output_quantum.load(Relaxed) as usize;
         let desired = (quantum + FRAME / 2).max(FRAME * 3 / 2).min(FRAME * 5);
         if out.len() < desired {
-            let strength = f32::from_bits(m.noise.load(Relaxed)).clamp(0., 1.);
             let mut raw = [0.0; FRAME];
             let mut filtered = [0.0; FRAME];
             let threshold = f32::from_bits(m.threshold.load(Relaxed));
@@ -376,15 +373,13 @@ fn network(
                 p.set_low_latency(m.low_latency.load(Relaxed) != 0);
                 let source = p.source.clone();
                 let controls = source.as_ref().filter(|s| s.customized.load(Relaxed));
-                let strength =
-                    controls.map_or(strength, |s| f32::from_bits(s.metrics.noise.load(Relaxed)));
                 let threshold = controls.map_or(threshold, |s| {
                     f32::from_bits(s.metrics.threshold.load(Relaxed))
                 });
                 let gain = controls.map_or(1., |s| f32::from_bits(s.metrics.gain.load(Relaxed)));
                 let mut a_frame = [0.; FRAME];
                 let mut b_frame = [0.; FRAME];
-                if let Some(valid) = p.tick(strength, threshold, &mut a_frame, &mut b_frame) {
+                if let Some(valid) = p.tick(threshold, &mut a_frame, &mut b_frame) {
                     for i in 0..FRAME {
                         raw[i] += a_frame[i];
                         filtered[i] += b_frame[i] * gain;
@@ -615,27 +610,21 @@ pub struct Lan {
     server: Option<JoinHandle<()>>,
 }
 impl Lan {
-    pub fn start(
-        output: Option<&cpal::Device>,
-        gain: f32,
-        noise: f32,
-        threshold: f32,
-    ) -> Result<Self, String> {
-        Self::bind(lan_address()?, PORT, output, gain, noise, threshold)
+    pub fn start(output: Option<&cpal::Device>, gain: f32, threshold: f32) -> Result<Self, String> {
+        Self::bind(lan_address()?, PORT, output, gain, threshold)
     }
     fn bind(
         ip: Ipv4Addr,
         port: u16,
         output: Option<&cpal::Device>,
         gain: f32,
-        noise: f32,
         threshold: f32,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddrV4::new(ip, port))
             .map_err(|e| format!("Servidor LAN: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let (output, p) = RemoteOutput::start(output, gain, noise, threshold)?;
+        let (output, p) = RemoteOutput::start(output, gain, threshold)?;
         let (visual, history) = HeapRb::new(512).split();
         let mut key = [0; 32];
         OsRng.fill_bytes(&mut key);
@@ -746,7 +735,7 @@ mod tests {
         assert!(p.packets.first_key_value().unwrap().0 >= &84);
         assert!(p.evicted >= 84);
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
-        assert_eq!(p.tick(0., 0., &mut a, &mut b), Some(true));
+        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
         assert!(p.next >= 85);
         assert!(!p.accept(mk(1)));
     }
@@ -768,7 +757,7 @@ mod tests {
             assert!(p.target <= 3);
         }
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
-        assert_eq!(p.tick(0., 0., &mut a, &mut b), Some(true));
+        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
         assert!(p.packets.len() <= 2);
     }
     #[test]
@@ -788,7 +777,7 @@ mod tests {
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
         for i in 2..1700u32 {
             p.accept(mk(i, 100 + i as u64 * 10));
-            p.tick(0., 0., &mut a, &mut b);
+            p.tick(0., &mut a, &mut b);
         }
         assert!(p.target <= 5, "target={}", p.target);
     }
@@ -808,12 +797,12 @@ mod tests {
         assert!(p.accept(mk(2)));
         assert!(p.accept(mk(1)));
         let (mut a, mut b) = ([0.; FRAME], [0.; FRAME]);
-        assert_eq!(p.tick(0., 0., &mut a, &mut b), Some(true));
+        assert_eq!(p.tick(0., &mut a, &mut b), Some(true));
         assert!(!p.accept(mk(0)));
     }
 }
 pub fn loopback_test() -> Result<(), String> {
-    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0., 0., 0.)?;
+    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0., 0.)?;
     let (_, fragment) = lan.url.split_once('#').ok_or("URL")?;
     let (host, key) = fragment
         .strip_prefix("host=")
@@ -920,7 +909,6 @@ pub fn loopback_test() -> Result<(), String> {
         for (index, source) in map.values().enumerate() {
             let m = &source.metrics;
             m.set_gain(if index == 1 { 0. } else { 0.5 });
-            m.noise.store(0f32.to_bits(), Relaxed);
             m.threshold.store(
                 (if index == 0 { 0.2f32 } else { 0.001f32 }).to_bits(),
                 Relaxed,
@@ -963,7 +951,7 @@ pub fn loopback_test() -> Result<(), String> {
     Ok(())
 }
 pub fn browser_test_server(low_latency: bool) -> Result<(), String> {
-    let lan = Lan::start(None, 0.0, 0.0, 0.)?;
+    let lan = Lan::start(None, 0.0, 0.)?;
     lan.output
         .metrics
         .low_latency

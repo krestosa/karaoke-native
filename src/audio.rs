@@ -12,7 +12,6 @@ use std::sync::{
 #[derive(Default)]
 pub struct Metrics {
     pub gain: AtomicU32,
-    pub noise: AtomicU32,
     pub threshold: AtomicU32,
     pub gate_input: AtomicU32,
     pub gate_output: AtomicU32,
@@ -32,6 +31,14 @@ pub struct Metrics {
     pub jitter_frames: AtomicU32,
     pub output_queue: AtomicU32,
     pub output_quantum: AtomicU32,
+    pub output_queue_after: AtomicU32,
+    pub capture_dropped: AtomicU64,
+    pub render_trimmed: AtomicU64,
+    pub output_frames: AtomicU64,
+    pub output_silence: AtomicU64,
+    pub startup_trimmed: AtomicU64,
+    pub min_quantum: AtomicU32,
+    pub max_quantum: AtomicU32,
     pub low_latency: AtomicU32,
     pub independent_sources: AtomicU32,
 }
@@ -68,7 +75,6 @@ impl Monitor {
         input: Option<&Device>,
         output: Option<&Device>,
         gain: f32,
-        noise: f32,
         threshold: f32,
     ) -> Result<Self, String> {
         let host = cpal::default_host();
@@ -87,7 +93,6 @@ impl Monitor {
         let (visual, history) = HeapRb::<f32>::new(512).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
-        m.noise.store(noise.to_bits(), Relaxed);
         m.threshold.store(threshold.to_bits(), Relaxed);
         let input = match ic.sample_format() {
             SampleFormat::F32 => capture::<f32>(&i, &ic.config(), producer, visual, m.clone()),
@@ -145,7 +150,6 @@ where
         move |data: &[T], _| {
             let mut dropped = 0u64;
             let mut processed = 0u64;
-            let noise = f32::from_bits(m.noise.load(Relaxed));
             let threshold = f32::from_bits(m.threshold.load(Relaxed));
             for frame in data.chunks_exact(channels) {
                 let s = frame.iter().map(|v| f32::from_sample(*v)).sum::<f32>() / channels as f32;
@@ -155,7 +159,7 @@ where
                     0.0
                 };
                 resampler.push(s, |sample| {
-                    processed += denoiser.gated(sample, noise, threshold, |raw, v| {
+                    processed += denoiser.gated(sample, threshold, |raw, v| {
                         raw_power += raw * raw;
                         if p.push(v).is_err() {
                             dropped += 1;
@@ -184,6 +188,7 @@ where
             m.frames.fetch_add((data.len() / channels) as u64, Relaxed);
             m.processed.fetch_add(processed, Relaxed);
             m.dropped.fetch_add(dropped, Relaxed);
+            m.capture_dropped.fetch_add(dropped, Relaxed);
         },
         move |_| {
             err.errors.fetch_add(1, Relaxed);
@@ -191,6 +196,19 @@ where
         None,
     )
     .map_err(|e| e.to_string())
+}
+// Shared WASAPI needs one callback of ready audio plus a small clock margin.
+// Keep LAN buffering independent from the local monitor.
+fn local_target(quantum: usize) -> usize {
+    quantum + (quantum / 4).max(4)
+}
+
+#[cfg(test)]
+#[test]
+fn local_queue_target_is_one_period_plus_margin() {
+    assert_eq!(local_target(480), 600);
+    assert_eq!(local_target(48), 60);
+    assert_eq!(local_target(1), 5);
 }
 fn render<T: SizedSample + FromSample<f32>>(
     d: &Device,
@@ -202,21 +220,61 @@ fn render<T: SizedSample + FromSample<f32>>(
     output_clocked: bool,
 ) -> Result<Stream, String> {
     let channels = c.channels as usize;
-    let target = (ir * 15 / 1000).max(1) as usize;
+    let network_target = (ir * 15 / 1000).max(1) as usize;
     let mut started = false;
+    let mut primed = false;
+    let mut callbacks = 0u32;
     let (mut prev, mut next, mut frac) = (0.0f32, 0.0f32, 0.0f64);
     let mut gain = 0.0f32;
     let err = m.clone();
     d.build_output_stream(
         c,
         move |data: &mut [T], _| {
+            callbacks = callbacks.saturating_add(1);
             let mut misses = 0;
             let mut dropped = 0;
             let quantum = ((data.len() / channels) as u64 * ir as u64).div_ceil(or as u64) as usize;
             m.output_quantum.store(quantum as u32, Relaxed);
-            let target = target.max(quantum + 4);
-            if q.len() > target * 3 {
-                while q.len() > target * 2 {
+            m.max_quantum.fetch_max(quantum as u32, Relaxed);
+            let _ = m.min_quantum.try_update(Relaxed, Relaxed, |n| {
+                Some(if n == 0 {
+                    quantum as u32
+                } else {
+                    n.min(quantum as u32)
+                })
+            });
+            let period = quantum.max((ir / 100) as usize);
+            let mut silent = 0u64;
+            let target = if output_clocked {
+                network_target.max(quantum + 4)
+            } else {
+                local_target(period)
+            };
+            let limit = if output_clocked {
+                target * 3
+            } else {
+                target + period * 2
+            };
+            // WASAPI's first writable buffer can be several engine periods.
+            // Prime on the first regular callback; don't inherit its backlog.
+            let regular = quantum <= (ir as usize / 100) * 3 / 2;
+            if !output_clocked && !primed {
+                if (regular || callbacks >= 3) && q.len() >= target {
+                    let mut stale = 0;
+                    while q.len() > target {
+                        q.pop();
+                        stale += 1;
+                    }
+                    m.startup_trimmed.fetch_add(stale, Relaxed);
+                    primed = true;
+                }
+            } else if q.len() > limit {
+                let keep = if output_clocked {
+                    target * 2
+                } else {
+                    target + period
+                };
+                while q.len() > keep {
                     q.pop();
                     dropped += 1;
                 }
@@ -225,11 +283,11 @@ fn render<T: SizedSample + FromSample<f32>>(
             let drift = if output_clocked {
                 0.0
             } else {
-                ((q.len() as f64 - target as f64) / target as f64 * 0.001).clamp(-0.004, 0.004)
+                ((q.len() as f64 - target as f64) / target as f64 * 0.01).clamp(-0.004, 0.004)
             };
             let step = ir as f64 / or as f64 * (1.0 + drift);
             for frame in data.chunks_exact_mut(channels) {
-                if !started && q.len() >= target {
+                if !started && (output_clocked || primed) && q.len() >= target {
                     prev = q.pop().unwrap_or(0.0);
                     next = q.pop().unwrap_or(0.0);
                     frac = 0.0;
@@ -252,6 +310,7 @@ fn render<T: SizedSample + FromSample<f32>>(
                     }
                     s
                 } else {
+                    silent += 1;
                     0.0
                 };
                 gain += (f32::from_bits(m.gain.load(Relaxed)) - gain) * 0.002;
@@ -260,6 +319,11 @@ fn render<T: SizedSample + FromSample<f32>>(
                     *v = value;
                 }
             }
+            m.output_queue_after.store(q.len() as u32, Relaxed);
+            m.output_frames
+                .fetch_add((data.len() / channels) as u64, Relaxed);
+            m.output_silence.fetch_add(silent, Relaxed);
+            m.render_trimmed.fetch_add(dropped, Relaxed);
             m.underruns.fetch_add(misses, Relaxed);
             m.dropped.fetch_add(dropped, Relaxed);
         },
@@ -281,7 +345,6 @@ impl RemoteOutput {
     pub fn start(
         output: Option<&Device>,
         gain: f32,
-        noise: f32,
         threshold: f32,
     ) -> Result<(Self, HeapProducer<f32>), String> {
         let host = cpal::default_host();
@@ -294,7 +357,6 @@ impl RemoteOutput {
         let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
-        m.noise.store(noise.to_bits(), Relaxed);
         m.threshold.store(threshold.to_bits(), Relaxed);
         let output = match oc.sample_format() {
             SampleFormat::F32 => {

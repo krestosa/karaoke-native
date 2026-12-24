@@ -226,7 +226,7 @@ public sealed class MainWindow : Window
         if(snapshot.Error){engine.PC(false);engine.LAN(false);snapshot=engine.Snapshot();StyleButtons();_ = Error("El dispositivo de audio dejó de responder.");}
         if(showMetrics){
             var m=snapshot.Metrics;
-            metrics.Text=snapshot.Lan?$"LAN {m.GetValueOrDefault("jitter")} ms  ·  Salida {m.GetValueOrDefault("output")} ms  ·  Pérdidas {m.GetValueOrDefault("missing")}":snapshot.Pc?"Micrófono de PC · WASAPI":"Sin entradas activas";
+            metrics.Text=snapshot.Lan?$"LAN {m.GetValueOrDefault("jitter")} ms  ·  Salida {m.GetValueOrDefault("output")} ms  ·  Pérdidas {m.GetValueOrDefault("missing")}":snapshot.Pc?$"PC · Cola {m.GetValueOrDefault("pc_queue")} ms · Bloque {m.GetValueOrDefault("pc_quantum")} ms":"Sin entradas activas";
         }
         if(mixerOpen&&mixerCards!=null)RefreshMixer();
         UpdateHover();
@@ -340,7 +340,7 @@ public sealed class MainWindow : Window
             stack.Children.Add(raw);stack.Children.Add(filtered);stack.Children.Add(noise);
             AutomationProperties.SetName(volume,m.Name+" volumen");AutomationProperties.SetName(noise,m.Name+" cancelación");
             AutomationProperties.SetName(raw,"Nivel de entrada");AutomationProperties.SetName(filtered,"Nivel filtrado");
-            ToolTipService.SetToolTip(noise,"Ajusta conjuntamente RNNoise y el umbral RMS. A la izquierda: desactivado. Gris: entrada; acento: salida filtrada.");
+            ToolTipService.SetToolTip(noise,"Umbral de ruido RMS. A la izquierda: audio directo sin filtrado. Gris: entrada; acento: salida.");
             volume.ValueChanged+=(_,_)=>Set();noise.ValueChanged+=(_,_)=>Set();Labels();Update(m);
             Root=new Border{Padding=new Thickness(12),CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(1),Child=stack};
             if(Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush",out var bg)&&bg is Brush brush)Root.Background=brush;
