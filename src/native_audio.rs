@@ -122,7 +122,7 @@ unsafe fn select_device(
     }
     found.ok_or_else(|| "Dispositivo seleccionado no disponible".into())
 }
-// USB microphone capture only: the render endpoint always remains shared.
+// USB capture requests exclusive mode; render mode is explicitly selected.
 // A conservative friendly-name check avoids grabbing other microphones.
 unsafe fn is_usb_capture(device: &IMMDevice) -> bool {
     let key = PROPERTYKEY {
@@ -135,7 +135,7 @@ unsafe fn is_usb_capture(device: &IMMDevice) -> bool {
         .and_then(|v| BSTR::try_from(&v))
         .is_ok_and(|s| s.to_string().to_ascii_lowercase().contains("usb"))
 }
-unsafe fn exclusive_capture(device: &IMMDevice) -> R<Endpoint> {
+unsafe fn exclusive_endpoint(device: &IMMDevice, flow: EDataFlow) -> R<Endpoint> {
     let probe: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(err)?;
     let (mut default, mut minimum) = (0i64, 0i64);
     probe
@@ -147,7 +147,11 @@ unsafe fn exclusive_capture(device: &IMMDevice) -> R<Endpoint> {
     // Prefer a directly supported PCM16 format (no engine conversions).
     let mut last = "Sin formato PCM16 exclusivo compatible".to_owned();
     for rate in [48000u32, 44100, 96000] {
-        for channels in [1u16, 2] {
+        for channels in if flow == eRender {
+            [2u16, 1]
+        } else {
+            [1u16, 2]
+        } {
             let format = WAVEFORMATEX {
                 wFormatTag: 1,
                 nChannels: channels,
@@ -224,13 +228,17 @@ unsafe fn endpoint(
     enumerator: &IMMDeviceEnumerator,
     flow: EDataFlow,
     selected: Option<&str>,
+    exclusive_output: bool,
 ) -> R<Endpoint> {
     let device = select_device(enumerator, flow, selected)?;
+    if flow == eRender && exclusive_output {
+        return fast_output(&device);
+    }
     if flow == eCapture
         && is_usb_capture(&device)
         && !std::env::args().any(|a| a == "--shared-capture")
     {
-        match exclusive_capture(&device) {
+        match exclusive_endpoint(&device, eCapture) {
             Ok(endpoint) => return Ok(endpoint),
             Err(e) => {
                 eprintln!("USB exclusivo no disponible: {e}");
@@ -305,6 +313,14 @@ unsafe fn endpoint(
         pcm16: false,
     })
 }
+unsafe fn fast_output(device: &IMMDevice) -> R<Endpoint> {
+    let output = exclusive_endpoint(device, eRender)?;
+    if output.period as u64 * 1000 >= output.rate as u64 * 5 {
+        return Err("La salida exclusiva no admite un período inferior a 5 ms".into());
+    }
+    Ok(output)
+}
+
 pub struct Native {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -322,6 +338,7 @@ impl Native {
         input: Option<String>,
         output: Option<String>,
         gain: f32,
+        exclusive_output: bool,
     ) -> R<(Self, Arc<Metrics>, HeapConsumer<f32>, u32)> {
         let (visual, history) = HeapRb::<f32>::new(512).split();
         let m = Arc::new(Metrics::default());
@@ -341,6 +358,7 @@ impl Native {
                         &tx,
                         input.as_deref(),
                         output.as_deref(),
+                        exclusive_output,
                     )
                 };
                 if let Err(e) = result {
@@ -401,6 +419,7 @@ unsafe fn run(
     tx: &mpsc::SyncSender<R<u32>>,
     input_name: Option<&str>,
     output_name: Option<&str>,
+    exclusive_output: bool,
 ) -> R<()> {
     CoInitializeEx(None, COINIT_MULTITHREADED)
         .ok()
@@ -408,8 +427,8 @@ unsafe fn run(
     let _com = Com;
     let e: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
-    let input = endpoint(&e, eCapture, input_name)?;
-    let output = endpoint(&e, eRender, output_name)?;
+    let input = endpoint(&e, eCapture, input_name, false)?;
+    let output = endpoint(&e, eRender, output_name, exclusive_output)?;
     let capture: IAudioCaptureClient = input.client.GetService().map_err(err)?;
     let render: IAudioRenderClient = output.client.GetService().map_err(err)?;
     let mut task = 0;
@@ -420,6 +439,7 @@ unsafe fn run(
     m.mmcss.store(priority.is_some() as u32, Relaxed);
     m.native_backend.store(1, Relaxed);
     m.exclusive_capture.store(input.exclusive as u32, Relaxed);
+    m.exclusive_output.store(output.exclusive as u32, Relaxed);
     m.capture_rate.store(input.rate, Relaxed);
     m.input_period_us.store(
         (input.period as u64 * 1_000_000 / input.rate as u64) as u32,
@@ -455,7 +475,12 @@ unsafe fn run(
     // Fill only one negotiated render period, not the entire endpoint buffer.
     // Leave roughly one capture period available to bridge asynchronous clocks.
     let input_q = (input.period as u64 * RATE as u64).div_ceil(input.rate as u64) as usize;
-    let target = input_q.max(quantum) + (quantum / 10).clamp(4, 48);
+    let target = input_q.max(quantum)
+        + if output.exclusive {
+            input_q + (quantum / 10).clamp(4, 48)
+        } else {
+            (quantum / 10).clamp(4, 48)
+        };
     let limit = (target + input_q + quantum).min(RATE as usize / 5 - 1);
     while !stop.load(Relaxed) {
         let status = WaitForMultipleObjects(&handles, false, 100);
@@ -477,7 +502,9 @@ unsafe fn run(
             && render_signal
             && pending_render.is_some_and(|t| t.elapsed() >= render_period.mul_f64(0.75));
         if deadline_missed {
-            m.underruns.fetch_add(1, Relaxed);
+            if !output.exclusive {
+                m.underruns.fetch_add(1, Relaxed);
+            }
             pending_render = None;
         }
         if started && render_signal && pending_render.is_none() {
@@ -571,7 +598,14 @@ unsafe fn run(
         if !started && bridge.q.len() < target {
             continue;
         }
-        let padding = output.client.GetCurrentPadding().map_err(err)?;
+        if output.exclusive && started && !render_signal {
+            continue;
+        }
+        let padding = if output.exclusive {
+            0
+        } else {
+            output.client.GetCurrentPadding().map_err(err)?
+        };
         m.endpoint_padding_us.store(
             (padding as u64 * 1_000_000 / output.rate as u64) as u32,
             Relaxed,
@@ -601,7 +635,7 @@ unsafe fn run(
         // Avoid consuming the last sample early solely due to rounding/drift;
         // never conceal a large deficit by stretching the signal.
         let available = (bridge.q.len() as f64 - bridge.phase).max(0.) / frames as f64;
-        if started && available < nominal * 0.99 && !deadline_missed {
+        if started && !output.exclusive && available < nominal * 0.99 && !deadline_missed {
             continue;
         }
         m.output_queue.store(bridge.q.len() as u32, Relaxed);
@@ -624,7 +658,14 @@ unsafe fn run(
                 }
             };
             for c in 0..output.channels {
-                std::ptr::write_unaligned(ptr.cast::<f32>().add(i * output.channels + c), v);
+                if output.pcm16 {
+                    std::ptr::write_unaligned(
+                        ptr.cast::<i16>().add(i * output.channels + c),
+                        (v * 32767.).round() as i16,
+                    );
+                } else {
+                    std::ptr::write_unaligned(ptr.cast::<f32>().add(i * output.channels + c), v);
+                }
             }
         }
         render.ReleaseBuffer(frames, 0).map_err(err)?;
@@ -660,4 +701,159 @@ fn bridge_direct_and_bounded() {
     assert_eq!(b.sample(1., 1.), Some(-0.5));
     assert_eq!(b.sample(1., 1.), Some(0.125));
     assert_eq!(b.sample(1., 1.), None);
+}
+
+impl Native {
+    pub fn start_remote(
+        output: Option<String>,
+        gain: f32,
+    ) -> R<(Self, Arc<Metrics>, HeapProducer<f32>, u32)> {
+        let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
+        let m = Arc::new(Metrics::default());
+        m.set_gain(gain);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let s = stop.clone();
+        let metrics = m.clone();
+        let worker = thread::Builder::new()
+            .name("karaoke-exclusive-render".into())
+            .spawn(move || {
+                let result = unsafe { run_remote(&s, &metrics, consumer, &tx, output.as_deref()) };
+                if let Err(e) = result {
+                    let _ = tx.try_send(Err(e));
+                    metrics.errors.fetch_add(1, Relaxed);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let native = Self {
+            stop,
+            worker: Some(worker),
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(rate)) => Ok((native, m, producer, rate)),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+unsafe fn run_remote(
+    stop: &AtomicBool,
+    m: &Metrics,
+    mut q: HeapConsumer<f32>,
+    tx: &mpsc::SyncSender<R<u32>>,
+    name: Option<&str>,
+) -> R<()> {
+    CoInitializeEx(None, COINIT_MULTITHREADED)
+        .ok()
+        .map_err(err)?;
+    let _com = Com;
+    let e: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
+    let output = endpoint(&e, eRender, name, true)?;
+    let render: IAudioRenderClient = output.client.GetService().map_err(err)?;
+    let mut task = 0;
+    let priority = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task)
+        .or_else(|_| AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task))
+        .ok()
+        .map(Mmcss);
+    let frames = output.capacity;
+    let period_us = (frames as u64 * 1_000_000 / output.rate as u64) as u32;
+    m.native_backend.store(1, Relaxed);
+    m.exclusive_output.store(1, Relaxed);
+    m.mmcss.store(priority.is_some() as u32, Relaxed);
+    m.output_period_us.store(period_us, Relaxed);
+    m.endpoint_latency_us.store(
+        (output.client.GetStreamLatency().map_err(err)? / 10).max(0) as u32,
+        Relaxed,
+    );
+    let step = RATE as f64 / output.rate as f64;
+    let quantum = (frames as u64 * RATE as u64).div_ceil(output.rate as u64) as u32;
+    m.output_quantum.store(quantum, Relaxed);
+    m.min_quantum.store(quantum, Relaxed);
+    m.max_quantum.store(quantum, Relaxed);
+    let _ = render.GetBuffer(frames).map_err(err)?;
+    render
+        .ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+        .map_err(err)?;
+    output.client.Start().map_err(err)?;
+    tx.send(Ok(output.rate)).map_err(|e| e.to_string())?;
+    let mut gain = 0f32;
+    let mut playing = false;
+    let mut phase = 0f64;
+    let mut previous = 0f32;
+    let mut next = 0f32;
+    let mut primed = false;
+    let mut last = std::time::Instant::now();
+    while !stop.load(Relaxed) {
+        let status = WaitForMultipleObjects(&[output.event.0], false, 100);
+        if status == WAIT_FAILED {
+            return Err("Espera exclusiva falló".into());
+        }
+        if status == WAIT_TIMEOUT {
+            if last.elapsed().as_secs() >= 2 {
+                return Err("Salida exclusiva sin eventos".into());
+            }
+            continue;
+        }
+        last = std::time::Instant::now();
+        let mut dropped = 0;
+        let target = quantum as usize + 2;
+        while q.len() > quantum as usize + 4 + 47 {
+            q.pop();
+            dropped += 1;
+        }
+        m.output_queue.store(q.len() as u32, Relaxed);
+        m.output_queue_max.fetch_max(q.len() as u32, Relaxed);
+        m.dropped.fetch_add(dropped, Relaxed);
+        m.render_trimmed.fetch_add(dropped, Relaxed);
+        let ready = q.len() >= target;
+        if !ready && playing {
+            m.underruns.fetch_add(1, Relaxed);
+        }
+        if !ready {
+            primed = false;
+            phase = 0.;
+        }
+        playing = ready;
+        let ptr = render.GetBuffer(frames).map_err(err)?;
+        if ptr.is_null() {
+            render
+                .ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                .map_err(err)?;
+            return Err("Salida exclusiva sin datos".into());
+        }
+        let requested = f32::from_bits(m.gain.load(Relaxed));
+        for i in 0..frames as usize {
+            let sample = if ready {
+                if !primed {
+                    previous = q.pop().unwrap_or(0.);
+                    next = q.pop().unwrap_or(previous);
+                    primed = true;
+                }
+                let sample = previous + (next - previous) * phase as f32;
+                phase += step;
+                while phase >= 1. {
+                    phase -= 1.;
+                    previous = next;
+                    next = q.pop().unwrap_or(previous);
+                }
+                sample
+            } else {
+                0.
+            };
+            gain += (requested - gain) * 0.004;
+            let v = ((sample * gain).clamp(-1., 1.) * 32767.).round() as i16;
+            for c in 0..output.channels {
+                std::ptr::write_unaligned(ptr.cast::<i16>().add(i * output.channels + c), v);
+            }
+        }
+        render.ReleaseBuffer(frames, 0).map_err(err)?;
+        m.endpoint_padding_us.store(period_us, Relaxed);
+        m.output_queue_after.store(q.len() as u32, Relaxed);
+        m.output_frames.fetch_add(frames as u64, Relaxed);
+        if !ready {
+            m.output_silence.fetch_add(frames as u64, Relaxed);
+        }
+    }
+    Ok(())
 }

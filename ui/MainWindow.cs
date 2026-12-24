@@ -43,7 +43,7 @@ public sealed class MainWindow : Window
     readonly IntPtr hwnd;
     Snapshot snapshot=new();
     bool showMetrics,closed,settingsOpen,mixerOpen;
-    bool fast=true;
+    bool fast=true,exclusiveOutput=true;
     Flyout? settingsFlyout,mixerFlyout;
     ContentDialog? dialog;
     StackPanel? mixerCards;
@@ -227,7 +227,9 @@ public sealed class MainWindow : Window
         if(snapshot.Error){engine.PC(false);engine.LAN(false);snapshot=engine.Snapshot();StyleButtons();_ = Error("El dispositivo de audio dejó de responder.");}
         if(showMetrics){
             var m=snapshot.Metrics;
-            metrics.Text=snapshot.Lan?$"LAN {m.GetValueOrDefault("jitter")} ms  ·  Salida {m.GetValueOrDefault("output")} ms  ·  Pérdidas {m.GetValueOrDefault("missing")}":snapshot.Pc?$"{(m.GetValueOrDefault("pc_exclusive")!=0?"USB exclusivo":m.GetValueOrDefault("pc_native")!=0?"WASAPI nativo":"WASAPI compatible")} · Entrada {m.GetValueOrDefault("pc_input_us")/1000.0:0.##} ms · Cola {m.GetValueOrDefault("pc_queue")} ms":"Sin entradas activas";
+            metrics.Text=snapshot.Lan?
+                (m.GetValueOrDefault("exclusive_output")!=0?$"Salida exclusiva {m.GetValueOrDefault("output_period_us")/1000.0:0.##} ms · Cola {m.GetValueOrDefault("output")} ms":$"LAN {m.GetValueOrDefault("jitter")} ms · Salida {m.GetValueOrDefault("output")} ms") :
+                snapshot.Pc?$"{(m.GetValueOrDefault("pc_exclusive")!=0?"USB exclusivo":m.GetValueOrDefault("pc_native")!=0?"WASAPI nativo":"WASAPI compatible")} · Entrada {m.GetValueOrDefault("pc_input_us")/1000.0:0.##} ms · Salida {m.GetValueOrDefault("pc_output_us")/1000.0:0.##} ms":"Sin entradas activas";
         }
         if(mixerOpen&&mixerCards!=null)RefreshMixer();
         UpdateHover();
@@ -253,8 +255,12 @@ public sealed class MainWindow : Window
         if(!canChange)panel.Children.Add(Text("Detené las entradas para cambiar dispositivos.",11));
         var metricSwitch=new ToggleSwitch{Header="Mostrar métricas",IsOn=showMetrics,OnContent="",OffContent=""};
         metricSwitch.Toggled+=(_,_)=>{showMetrics=metricSwitch.IsOn;metrics.Visibility=showMetrics?Visibility.Visible:Visibility.Collapsed;Refresh();};panel.Children.Add(metricSwitch);
-        var latency=new ToggleSwitch{Header="Baja latencia Wi-Fi",IsOn=fast,OnContent="",OffContent=""};
-        latency.Toggled+=(_,_)=>{fast=latency.IsOn;engine.Fast(fast);};panel.Children.Add(latency);
+        var exclusive=new ToggleSwitch{Header="Salida exclusiva",IsOn=exclusiveOutput,IsEnabled=canChange,OnContent="",OffContent=""};
+        panel.Children.Add(exclusive);
+        panel.Children.Add(Text("Modo de baja latencia: reserva la salida para Karaoke. Para música externa o USB y Wi-Fi simultáneos, desactivá esta opción.",11));
+        var latency=new ToggleSwitch{Header="Baja latencia Wi-Fi",IsOn=fast||exclusiveOutput,IsEnabled=!exclusiveOutput,OnContent="",OffContent=""};
+        exclusive.Toggled+=(_,_)=>{var r=engine.ExclusiveOutput(exclusive.IsOn);if(r.Ok){exclusiveOutput=exclusive.IsOn;latency.IsEnabled=!exclusiveOutput;latency.IsOn=fast||exclusiveOutput;}else{exclusive.IsOn=exclusiveOutput;}};
+        latency.Toggled+=(_,_)=>{if(!exclusiveOutput){fast=latency.IsOn;engine.Fast(fast);}};panel.Children.Add(latency);
         var floatingSwitch=new ToggleSwitch{Header="Ventana flotante",IsOn=floating,OnContent="",OffContent=""};
         floatingSwitch.Toggled+=(_,_)=>{floating=floatingSwitch.IsOn;ApplyFloating();};panel.Children.Add(floatingSwitch);
         settingsFlyout=FlyoutFor(panel);settingsOpen=true;settingsFlyout.Closed+=(_,_)=>settingsOpen=false;settingsFlyout.ShowAt(settingsButton);

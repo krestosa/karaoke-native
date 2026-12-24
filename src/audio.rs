@@ -28,6 +28,7 @@ pub struct Metrics {
     pub output_queue: AtomicU32,
     pub output_quantum: AtomicU32,
     pub output_queue_after: AtomicU32,
+    pub output_queue_max: AtomicU32,
     pub capture_dropped: AtomicU64,
     pub render_trimmed: AtomicU64,
     pub output_frames: AtomicU64,
@@ -40,6 +41,7 @@ pub struct Metrics {
     pub capture_discontinuities: AtomicU64,
     pub native_backend: AtomicU32,
     pub exclusive_capture: AtomicU32,
+    pub exclusive_output: AtomicU32,
     pub capture_rate: AtomicU32,
     pub capture_packet_min: AtomicU32,
     pub capture_packet_max: AtomicU32,
@@ -84,13 +86,28 @@ impl Monitor {
         output: Option<&Device>,
         gain: f32,
     ) -> Result<Self, String> {
-        if !std::env::args().any(|a| a == "--legacy-audio") {
+        Self::start_mode(
+            input,
+            output,
+            gain,
+            std::env::args().any(|a| a == "--exclusive-output"),
+        )
+    }
+    pub fn start_mode(
+        input: Option<&Device>,
+        output: Option<&Device>,
+        gain: f32,
+        exclusive: bool,
+    ) -> Result<Self, String> {
+        if exclusive || !std::env::args().any(|a| a == "--legacy-audio") {
             let input_name = input.map(|d| d.name()).transpose();
             let output_name = output.map(|d| d.name()).transpose();
             if let (Ok(i), Ok(o)) = (input_name, output_name) {
-                if let Ok((native, metrics, history, rate)) =
-                    crate::native_audio::Native::start(i, o, gain)
-                {
+                let result = crate::native_audio::Native::start(i, o, gain, exclusive);
+                if exclusive && result.is_err() {
+                    return Err(result.err().unwrap());
+                }
+                if let Ok((native, metrics, history, rate)) = result {
                     return Ok(Self {
                         _input: None,
                         _output: None,
@@ -101,6 +118,9 @@ impl Monitor {
                     });
                 }
             }
+        }
+        if exclusive {
+            return Err("Salida exclusiva no disponible".into());
         }
         let host = cpal::default_host();
         let i = input
@@ -364,12 +384,34 @@ fn render<T: SizedSample + FromSample<f32>>(
 
 /// Playback stream for the LAN mixer; network and capture share the same output engine.
 pub struct RemoteOutput {
-    _output: Stream,
+    _output: Option<Stream>,
+    _native: Option<crate::native_audio::Native>,
     pub metrics: Arc<Metrics>,
     pub rate: u32,
 }
 impl RemoteOutput {
-    pub fn start(output: Option<&Device>, gain: f32) -> Result<(Self, HeapProducer<f32>), String> {
+    pub fn start(
+        output: Option<&Device>,
+        gain: f32,
+        exclusive: bool,
+    ) -> Result<(Self, HeapProducer<f32>), String> {
+        if exclusive {
+            let name = output
+                .map(|d| d.name())
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let (native, metrics, producer, rate) =
+                crate::native_audio::Native::start_remote(name, gain)?;
+            return Ok((
+                Self {
+                    _output: None,
+                    _native: Some(native),
+                    metrics,
+                    rate,
+                },
+                producer,
+            ));
+        }
         let host = cpal::default_host();
         let o = output
             .cloned()
@@ -398,7 +440,8 @@ impl RemoteOutput {
         output.play().map_err(|e| e.to_string())?;
         Ok((
             Self {
-                _output: output,
+                _output: Some(output),
+                _native: None,
                 metrics: m,
                 rate: or,
             },

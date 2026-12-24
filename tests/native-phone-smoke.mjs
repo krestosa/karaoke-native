@@ -10,7 +10,7 @@ function tap(xml,label){const p=node(xml,label);if(!p)return false;sh('input','t
 let server,out='',err='',active=false;
 async function until(fn,ms=10000){const end=Date.now()+ms;while(Date.now()<end){const v=fn();if(v)return v;await sleep(100);}throw Error('Timeout');}
 try{
- server=spawn(exe,['--native-test-server'],{windowsHide:true,stdio:['pipe','pipe','pipe']});server.stdout.on('data',b=>out+=b);server.stderr.on('data',b=>err+=b);
+ server=spawn(exe,['--native-test-server',...process.argv.slice(4)],{windowsHide:true,stdio:['pipe','pipe','pipe']});server.stdout.on('data',b=>out+=b);server.stderr.on('data',b=>err+=b);
  const url=(await until(()=>{if(server.exitCode!==null)throw Error('Receiver exited: '+err);return out.match(/URL=(karaokemic:\/\/\S+)/);}))[1];
  sh("am start -a android.intent.action.VIEW -d '"+url+"' -n com.karaoke.mic/.MainActivity");
  await sleep(900);let xml=ui();assert(tap(xml,'Activar micrófono'),'No button on native app');active=true;
@@ -27,6 +27,8 @@ try{
  const stats=logs.split(/\r?\n/).filter(line=>line.includes('En directo | UDP | PCM 48 kHz')).at(-1);
  assert(stats,'No confirmed native capture; check foreground app or UDP connectivity');console.log(stats.slice(stats.indexOf('En directo')));
  server.stdin.write('\n');await until(()=>out.includes('PEERS='));
+ const exclusive=out.match(/EXCLUSIVE_OUTPUT=1 PERIOD_US=(\d+) ENDPOINT_LATENCY_US=(\d+) QUEUE_AFTER_US=(\d+) QUEUE_MAX_US=(\d+)/);
+ if(process.argv.includes('--exclusive-output')){assert(exclusive&&Number(exclusive[1])<5000&&Number(exclusive[2])<5000&&Number(exclusive[4])<5000,'Exclusive output target not met');console.log(exclusive[0]);}
  const counters=out.match(/PEERS=\d+ RECEIVED=\d+ PLAYED=\d+ MISSING=\d+ LATE=\d+ UNDERRUNS=\d+ DROPPED=\d+ JITTER_MS=\d+ OUTPUT_MS=\d+ GAP_MAX_MS=\d+ ERRORS=\d+/);
  assert(counters,'Missing server counters');console.log(counters[0]);const c=Object.fromEntries([...counters[0].matchAll(/([A-Z_]+)=(\d+)/g)].map(m=>[m[1],Number(m[2])]));
  assert(c.PEERS===1&&c.RECEIVED>=800&&c.PLAYED>0&&c.ERRORS===0&&c.UNDERRUNS===0&&c.DROPPED===0,'Native UDP receiver failed');

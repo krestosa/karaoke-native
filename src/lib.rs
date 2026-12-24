@@ -17,6 +17,7 @@ pub struct Engine {
     output: usize,
     gain: f32,
     fast: bool,
+    exclusive_output: bool,
 }
 impl Engine {
     fn new() -> Self {
@@ -29,16 +30,21 @@ impl Engine {
             output: 0,
             gain: 0.2,
             fast: true,
+            exclusive_output: true,
         }
     }
     fn start_pc(&mut self) -> Result<(), String> {
         if self.monitor.is_some() {
             return Ok(());
         }
-        let monitor = audio::Monitor::start(
+        if self.exclusive_output && self.lan.is_some() {
+            return Err("Detené LAN antes de usar la salida exclusiva con USB, o seleccioná salida compartida.".into());
+        }
+        let monitor = audio::Monitor::start_mode(
             self.input.checked_sub(1).and_then(|n| self.inputs.get(n)),
             self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
             self.gain,
+            self.exclusive_output,
         )?;
         self.monitor = Some(monitor);
         Ok(())
@@ -47,15 +53,19 @@ impl Engine {
         if self.lan.is_some() {
             return Ok(());
         }
-        let l = lan::Lan::start(
+        if self.exclusive_output && self.monitor.is_some() {
+            return Err("Detené USB antes de usar la salida exclusiva con LAN, o seleccioná salida compartida.".into());
+        }
+        let l = lan::Lan::start_mode(
             self.output.checked_sub(1).and_then(|n| self.outputs.get(n)),
             1.,
+            self.exclusive_output,
         )?;
         l.output.metrics.independent_sources.store(1, Relaxed);
         l.output
             .metrics
             .low_latency
-            .store(self.fast as u32, Relaxed);
+            .store((self.fast || self.exclusive_output) as u32, Relaxed);
         self.lan = Some(l);
         Ok(())
     }
@@ -100,9 +110,11 @@ impl Engine {
                 }
             }
             let m = &l.output.metrics;
-            metrics = json!({"jitter":m.jitter_frames.load(Relaxed)*lan::FRAME_MS,"output":m.output_queue.load(Relaxed)*1000/48000,"missing":m.missing.load(Relaxed)+m.late.load(Relaxed),"underruns":m.underruns.load(Relaxed)});
+            metrics = json!({"exclusive_output":m.exclusive_output.load(Relaxed),"output_period_us":m.output_period_us.load(Relaxed),"output_after_us":m.output_queue_after.load(Relaxed)*1000/48,"jitter":m.jitter_frames.load(Relaxed)*lan::FRAME_MS,"output":m.output_queue.load(Relaxed)*1000/48000,"missing":m.missing.load(Relaxed)+m.late.load(Relaxed),"underruns":m.underruns.load(Relaxed)});
         }
         if let Some(m) = &self.monitor {
+            metrics["pc_output_exclusive"] = json!(m.metrics.exclusive_output.load(Relaxed));
+            metrics["pc_output_us"] = json!(m.metrics.output_period_us.load(Relaxed));
             metrics["pc_native"] = json!(m.metrics.native_backend.load(Relaxed));
             metrics["pc_exclusive"] = json!(m.metrics.exclusive_capture.load(Relaxed));
             metrics["pc_input_us"] = json!(m.metrics.input_period_us.load(Relaxed));
@@ -214,8 +226,23 @@ pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
     let e = &mut *p;
     e.fast = on != 0;
     if let Some(l) = &e.lan {
-        l.output.metrics.low_latency.store(on as u32, Relaxed);
+        l.output
+            .metrics
+            .low_latency
+            .store((on != 0 || e.exclusive_output) as u32, Relaxed);
     }
+}
+/// # Safety
+/// `p` must be a live, exclusively accessed engine.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_exclusive_output(p: *mut Engine, on: i32) -> *mut c_char {
+    let e = &mut *p;
+    result(if e.monitor.is_some() || e.lan.is_some() {
+        Err("Detené las entradas antes de cambiar el modo de salida".into())
+    } else {
+        e.exclusive_output = on != 0;
+        Ok(())
+    })
 }
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.

@@ -364,7 +364,13 @@ fn network(
         // wall timer. Keep one callback plus half a block ready; never free-run.
         let quantum = m.output_quantum.load(Relaxed) as usize;
         let desired = if low {
-            (quantum.max(FRAME * 2) + 48).min(FRAME * 40)
+            (quantum.max(FRAME * 2)
+                + if m.exclusive_output.load(Relaxed) != 0 {
+                    4
+                } else {
+                    48
+                })
+            .min(FRAME * 40)
         } else {
             (quantum + FRAME * 5).clamp(FRAME * 15, FRAME * 50)
         };
@@ -789,7 +795,18 @@ pub struct Lan {
 }
 impl Lan {
     pub fn start(output: Option<&cpal::Device>, gain: f32) -> Result<Self, String> {
-        Self::bind(lan_address()?, PORT, output, gain, false)
+        Self::start_mode(
+            output,
+            gain,
+            std::env::args().any(|a| a == "--exclusive-output"),
+        )
+    }
+    pub fn start_mode(
+        output: Option<&cpal::Device>,
+        gain: f32,
+        exclusive: bool,
+    ) -> Result<Self, String> {
+        Self::bind(lan_address()?, PORT, output, gain, false, exclusive)
     }
     fn bind(
         ip: Ipv4Addr,
@@ -797,6 +814,7 @@ impl Lan {
         output: Option<&cpal::Device>,
         gain: f32,
         web_diagnostic: bool,
+        exclusive: bool,
     ) -> Result<Self, String> {
         let udp = UdpSocket::bind(SocketAddrV4::new(ip, port))
             .map_err(|e| format!("Servidor UDP LAN: {e}"))?;
@@ -811,7 +829,7 @@ impl Lan {
         };
         udp.set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(|e| e.to_string())?;
-        let (output, p) = RemoteOutput::start(output, gain)?;
+        let (output, p) = RemoteOutput::start(output, gain, exclusive)?;
         let (visual, history) = HeapRb::new(512).split();
         let mut key = [0; 32];
         OsRng.fill_bytes(&mut key);
@@ -909,7 +927,14 @@ fn encrypt(c: &Aes256Gcm, n: &[u8; 8], seq: u32, pcm: &[u8]) -> Vec<u8> {
 }
 pub fn loopback_test() -> Result<(), String> {
     let fast = std::env::args().any(|a| a == "--lan-test-fast");
-    let mut lan = Lan::bind(Ipv4Addr::LOCALHOST, 0, None, 0., true)?;
+    let mut lan = Lan::bind(
+        Ipv4Addr::LOCALHOST,
+        0,
+        None,
+        0.,
+        true,
+        std::env::args().any(|a| a == "--exclusive-output"),
+    )?;
     lan.output.metrics.low_latency.store(fast as u32, Relaxed);
     let (_, fragment) = lan.web_url.split_once('#').ok_or("URL")?;
     let (host, key) = fragment
@@ -995,7 +1020,7 @@ pub fn loopback_test() -> Result<(), String> {
     let errors = lan.output.metrics.errors.load(Relaxed);
     let frames = lan.output.metrics.processed.load(Relaxed);
     if count != 4 || errors != 0 || max == 0. {
-        return Err(format!("peers={count} errors={errors} max={max}"));
+        return Err(format!("peers={count} errors={errors} max={max} frames={frames} received={} played={} missing={} late={} queue={} after={} underruns={} drops={} output_frames={} quantum={}",lan.output.metrics.received.load(Relaxed),lan.output.metrics.played.load(Relaxed),lan.output.metrics.missing.load(Relaxed),lan.output.metrics.late.load(Relaxed),lan.output.metrics.output_queue.load(Relaxed),lan.output.metrics.output_queue_after.load(Relaxed),lan.output.metrics.underruns.load(Relaxed),lan.output.metrics.dropped.load(Relaxed),lan.output.metrics.output_frames.load(Relaxed),lan.output.metrics.output_quantum.load(Relaxed)));
     }
     // Independent gain and mute through the actual LAN path.
     {
@@ -1026,6 +1051,14 @@ pub fn loopback_test() -> Result<(), String> {
     }
     println!("Independent source controls: verified for four sources (5 and 10 ms wire modes), fast={fast}");
     let m = &lan.output.metrics;
+    println!(
+        "EXCLUSIVE_OUTPUT={} PERIOD_US={} ENDPOINT_LATENCY_US={} QUEUE_AFTER_US={} QUEUE_MAX_US={}",
+        m.exclusive_output.load(Relaxed),
+        m.output_period_us.load(Relaxed),
+        m.endpoint_latency_us.load(Relaxed),
+        m.output_queue_after.load(Relaxed) * 1000 / 48,
+        m.output_queue_max.load(Relaxed) * 1000 / 48
+    );
     println!("RECEIVED={} PLAYED={} MISSING={} LATE={} JITTER_MS={} OUTPUT_MS={} UNDERRUNS={} DROPPED={}",m.received.load(Relaxed),m.played.load(Relaxed),m.missing.load(Relaxed),m.late.load(Relaxed),m.jitter_frames.load(Relaxed)*FRAME_MS,m.output_queue.load(Relaxed)*1000/48000,m.underruns.load(Relaxed),m.dropped.load(Relaxed));
     let host = host.to_owned();
     drop(lan);
@@ -1036,7 +1069,7 @@ pub fn loopback_test() -> Result<(), String> {
     Ok(())
 }
 pub fn browser_test_server(low_latency: bool) -> Result<(), String> {
-    let lan = Lan::bind(lan_address()?, PORT, None, 0., true)?;
+    let lan = Lan::bind(lan_address()?, PORT, None, 0., true, false)?;
     lan.output
         .metrics
         .low_latency
@@ -1066,6 +1099,14 @@ pub fn native_test_server() -> Result<(), String> {
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
     let m = &lan.output.metrics;
+    println!(
+        "EXCLUSIVE_OUTPUT={} PERIOD_US={} ENDPOINT_LATENCY_US={} QUEUE_AFTER_US={} QUEUE_MAX_US={}",
+        m.exclusive_output.load(Relaxed),
+        m.output_period_us.load(Relaxed),
+        m.endpoint_latency_us.load(Relaxed),
+        m.output_queue_after.load(Relaxed) * 1000 / 48,
+        m.output_queue_max.load(Relaxed) * 1000 / 48
+    );
     println!("PEERS={} RECEIVED={} PLAYED={} MISSING={} LATE={} UNDERRUNS={} DROPPED={} JITTER_MS={} OUTPUT_MS={} GAP_MAX_MS={} ERRORS={}",lan.peers.load(Relaxed),m.received.load(Relaxed),m.played.load(Relaxed),m.missing.load(Relaxed),m.late.load(Relaxed),m.underruns.load(Relaxed),m.dropped.load(Relaxed),m.jitter_frames.load(Relaxed)*FRAME_MS,m.output_queue.load(Relaxed)*1000/48000,m.arrival_gap_ms.load(Relaxed),m.errors.load(Relaxed));
     Ok(())
 }

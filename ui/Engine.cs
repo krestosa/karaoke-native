@@ -24,6 +24,8 @@ internal sealed class Engine : IDisposable
     public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
     public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
     public Result Set(Mic mic)=>Read<Result>(karaoke_controls(handle,mic.Id,mic.Gain));
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_exclusive_output(IntPtr p,int on);
+    public Result ExclusiveOutput(bool on)=>Read<Result>(karaoke_exclusive_output(handle,on?1:0));
     public void Fast(bool on)=>karaoke_fast(handle,on?1:0);
     public Devices Devices(bool refresh=false)=>Read<Devices>(karaoke_devices(handle,refresh?1:0));
     public Result Select(int input,int output)=>Read<Result>(karaoke_select(handle,(nuint)input,(nuint)output));
