@@ -227,7 +227,7 @@ public sealed class MainWindow : Window
         if(snapshot.Error){engine.PC(false);engine.LAN(false);snapshot=engine.Snapshot();StyleButtons();_ = Error("El dispositivo de audio dejó de responder.");}
         if(showMetrics){
             var m=snapshot.Metrics;
-            metrics.Text=snapshot.Lan?$"LAN {m.GetValueOrDefault("jitter")} ms  ·  Salida {m.GetValueOrDefault("output")} ms  ·  Pérdidas {m.GetValueOrDefault("missing")}":snapshot.Pc?$"{(m.GetValueOrDefault("pc_native")!=0?"WASAPI nativo":"WASAPI compatible")} · Cola {m.GetValueOrDefault("pc_queue")} ms · Bloque {m.GetValueOrDefault("pc_quantum")} ms":"Sin entradas activas";
+            metrics.Text=snapshot.Lan?$"LAN {m.GetValueOrDefault("jitter")} ms  ·  Salida {m.GetValueOrDefault("output")} ms  ·  Pérdidas {m.GetValueOrDefault("missing")}":snapshot.Pc?$"{(m.GetValueOrDefault("pc_exclusive")!=0?"USB exclusivo":m.GetValueOrDefault("pc_native")!=0?"WASAPI nativo":"WASAPI compatible")} · Entrada {m.GetValueOrDefault("pc_input_us")/1000.0:0.##} ms · Cola {m.GetValueOrDefault("pc_queue")} ms":"Sin entradas activas";
         }
         if(mixerOpen&&mixerCards!=null)RefreshMixer();
         UpdateHover();

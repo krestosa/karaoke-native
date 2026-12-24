@@ -71,6 +71,7 @@ fn main() {
                 let miss0 = m.metrics.underruns.load(Relaxed);
                 let silence0 = m.metrics.output_silence.load(Relaxed);
                 println!("backend={} mmcss={} input_period_us={} output_period_us={} endpoint_latency_us={}",m.metrics.native_backend.load(Relaxed),m.metrics.mmcss.load(Relaxed),m.metrics.input_period_us.load(Relaxed),m.metrics.output_period_us.load(Relaxed),m.metrics.endpoint_latency_us.load(Relaxed));
+                println!("exclusive_capture={} capture_rate={} capture_packet_min={} capture_packet_max={}",m.metrics.exclusive_capture.load(Relaxed),m.metrics.capture_rate.load(Relaxed),m.metrics.capture_packet_min.load(Relaxed),m.metrics.capture_packet_max.load(Relaxed));
                 let mut queue = 0u64;
                 let mut maxq = 0u32;
                 let mut after = 0u64;
@@ -121,6 +122,8 @@ fn main() {
                     || m.metrics.dropped.load(Relaxed) != drop0
                     || m.metrics.output_silence.load(Relaxed) != silence0
                     || m.metrics.capture_discontinuities.load(Relaxed) != discontinuity0
+                    || (std::env::args().any(|a| a == "--require-exclusive")
+                        && m.metrics.exclusive_capture.load(Relaxed) != 1)
                     || (std::env::args().any(|a| a == "--require-native")
                         && m.metrics.native_backend.load(Relaxed) != 1)
                 {

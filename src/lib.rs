@@ -104,6 +104,8 @@ impl Engine {
         }
         if let Some(m) = &self.monitor {
             metrics["pc_native"] = json!(m.metrics.native_backend.load(Relaxed));
+            metrics["pc_exclusive"] = json!(m.metrics.exclusive_capture.load(Relaxed));
+            metrics["pc_input_us"] = json!(m.metrics.input_period_us.load(Relaxed));
             metrics["pc_padding_us"] = json!(m.metrics.endpoint_padding_us.load(Relaxed));
             metrics["pc_queue"] = json!(m.metrics.output_queue.load(Relaxed) * 1000 / 48000);
             metrics["pc_quantum"] = json!(m.metrics.output_quantum.load(Relaxed) * 1000 / 48000);

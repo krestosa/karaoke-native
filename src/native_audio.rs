@@ -1,4 +1,4 @@
-//! Event-driven shared WASAPI monitor. All COM objects live on one worker.
+//! Event-driven WASAPI monitor (USB capture exclusive when supported). All COM objects live on one worker.
 use crate::{
     audio::Metrics,
     dsp::{Resampler, FRAME, RATE},
@@ -80,6 +80,8 @@ struct Endpoint {
     channels: usize,
     period: u32,
     capacity: u32,
+    exclusive: bool,
+    pcm16: bool,
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
@@ -120,12 +122,121 @@ unsafe fn select_device(
     }
     found.ok_or_else(|| "Dispositivo seleccionado no disponible".into())
 }
+// USB microphone capture only: the render endpoint always remains shared.
+// A conservative friendly-name check avoids grabbing other microphones.
+unsafe fn is_usb_capture(device: &IMMDevice) -> bool {
+    let key = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    device
+        .OpenPropertyStore(STGM_READ)
+        .and_then(|s| s.GetValue(&key))
+        .and_then(|v| BSTR::try_from(&v))
+        .is_ok_and(|s| s.to_string().to_ascii_lowercase().contains("usb"))
+}
+unsafe fn exclusive_capture(device: &IMMDevice) -> R<Endpoint> {
+    let probe: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(err)?;
+    let (mut default, mut minimum) = (0i64, 0i64);
+    probe
+        .GetDevicePeriod(Some(&mut default), Some(&mut minimum))
+        .map_err(err)?;
+    if minimum <= 0 || minimum > 1_000_000 {
+        return Err("Período exclusivo inválido".into());
+    }
+    // Prefer a directly supported PCM16 format (no engine conversions).
+    let mut last = "Sin formato PCM16 exclusivo compatible".to_owned();
+    for rate in [48000u32, 44100, 96000] {
+        for channels in [1u16, 2] {
+            let format = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: channels,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * channels as u32 * 2,
+                nBlockAlign: channels * 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            if probe
+                .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &format, None)
+                .0
+                != 0
+            {
+                continue;
+            }
+            let mut client: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(err)?;
+            let mut duration = minimum;
+            let mut result = client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                duration,
+                duration,
+                &format,
+                None,
+            );
+            if result
+                .as_ref()
+                .is_err_and(|e| e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)
+            {
+                let aligned = client.GetBufferSize().map_err(err)?;
+                duration = ((aligned as u64 * 10_000_000 + rate as u64 / 2) / rate as u64) as i64;
+                drop(client);
+                client = device.Activate(CLSCTX_ALL, None).map_err(err)?;
+                result = client.Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    duration,
+                    duration,
+                    &format,
+                    None,
+                );
+            }
+            if let Err(e) = result {
+                last = e.to_string();
+                if e.code() == AUDCLNT_E_DEVICE_IN_USE
+                    || e.code() == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+                {
+                    return Err(last);
+                }
+                continue;
+            }
+            let event = Event::new()?;
+            client.SetEventHandle(event.0).map_err(err)?;
+            let capacity = client.GetBufferSize().map_err(err)?;
+            if capacity == 0 || capacity > rate / 5 {
+                return Err("Búfer exclusivo inválido".into());
+            }
+            return Ok(Endpoint {
+                client,
+                event,
+                rate,
+                channels: channels as usize,
+                period: capacity,
+                capacity,
+                exclusive: true,
+                pcm16: true,
+            });
+        }
+    }
+    Err(last)
+}
 unsafe fn endpoint(
     enumerator: &IMMDeviceEnumerator,
     flow: EDataFlow,
     selected: Option<&str>,
 ) -> R<Endpoint> {
     let device = select_device(enumerator, flow, selected)?;
+    if flow == eCapture
+        && is_usb_capture(&device)
+        && !std::env::args().any(|a| a == "--shared-capture")
+    {
+        match exclusive_capture(&device) {
+            Ok(endpoint) => return Ok(endpoint),
+            Err(e) => {
+                eprintln!("USB exclusivo no disponible: {e}");
+            }
+        }
+    }
     let client: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(err)?;
     let format = Format(client.GetMixFormat().map_err(err)?);
     let f = std::ptr::read_unaligned(format.0);
@@ -190,6 +301,8 @@ unsafe fn endpoint(
         channels: f.nChannels as usize,
         period,
         capacity,
+        exclusive: false,
+        pcm16: false,
     })
 }
 pub struct Native {
@@ -306,6 +419,8 @@ unsafe fn run(
         .map(Mmcss);
     m.mmcss.store(priority.is_some() as u32, Relaxed);
     m.native_backend.store(1, Relaxed);
+    m.exclusive_capture.store(input.exclusive as u32, Relaxed);
+    m.capture_rate.store(input.rate, Relaxed);
     m.input_period_us.store(
         (input.period as u64 * 1_000_000 / input.rate as u64) as u32,
         Relaxed,
@@ -368,11 +483,25 @@ unsafe fn run(
         if started && render_signal && pending_render.is_none() {
             pending_render = Some(last_event);
         }
-        while capture.GetNextPacketSize().map_err(err)? > 0 {
+        let mut exclusive_ready = input.exclusive && status == WAIT_OBJECT_0;
+        while if input.exclusive {
+            std::mem::take(&mut exclusive_ready)
+        } else {
+            capture.GetNextPacketSize().map_err(err)? > 0
+        } {
             let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
             capture
                 .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
                 .map_err(err)?;
+            if frames == 0 {
+                break;
+            }
+            m.capture_packet_min
+                .try_update(Relaxed, Relaxed, |n| {
+                    Some(if n == 0 { frames } else { n.min(frames) })
+                })
+                .ok();
+            m.capture_packet_max.fetch_max(frames, Relaxed);
             if frames > input.capacity {
                 capture.ReleaseBuffer(frames).map_err(err)?;
                 return Err("Paquete WASAPI inválido".into());
@@ -392,9 +521,12 @@ unsafe fn run(
                 } else {
                     let mut sum = 0.;
                     for c in 0..input.channels {
-                        let v = std::ptr::read_unaligned(
-                            data.cast::<f32>().add(i * input.channels + c),
-                        );
+                        let index = i * input.channels + c;
+                        let v = if input.pcm16 {
+                            std::ptr::read_unaligned(data.cast::<i16>().add(index)) as f32 / 32768.
+                        } else {
+                            std::ptr::read_unaligned(data.cast::<f32>().add(index))
+                        };
                         if v.is_finite() {
                             sum += v.clamp(-1., 1.);
                         }
