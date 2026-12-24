@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod audio;
 mod dsp;
+use ringbuf::traits::Consumer;
 #[allow(dead_code)]
 mod lan;
 mod native_audio;
@@ -177,7 +178,7 @@ impl Engine {
         let mut count = 0;
         if let Some(m) = &mut self.monitor {
             while count < out.len() {
-                let Some(v) = m.history.pop() else {
+                let Some(v) = m.history.try_pop() else {
                     break;
                 };
                 out[count] = v;
@@ -187,7 +188,7 @@ impl Engine {
         if let Some(l) = &mut self.lan {
             let mut i = 0;
             while i < out.len() {
-                let Some(v) = l.history.pop() else {
+                let Some(v) = l.history.try_pop() else {
                     break;
                 };
                 if i < count {

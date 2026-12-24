@@ -3,7 +3,7 @@ use crate::{
     audio::Metrics,
     dsp::{Resampler, FRAME, RATE},
 };
-use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
+use ringbuf::{traits::*, HeapCons, HeapProd, HeapRb};
 use std::{
     collections::VecDeque,
     sync::{
@@ -355,7 +355,7 @@ impl Native {
         output: Option<String>,
         gain: f32,
         exclusive_output: bool,
-    ) -> R<(Self, Arc<Metrics>, HeapConsumer<f32>, u32)> {
+    ) -> R<(Self, Arc<Metrics>, HeapCons<f32>, u32)> {
         let (visual, history) = HeapRb::<f32>::new(512).split();
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
@@ -431,7 +431,7 @@ impl Bridge {
 unsafe fn run(
     stop: &AtomicBool,
     m: &Metrics,
-    mut visual: HeapProducer<f32>,
+    mut visual: HeapProd<f32>,
     tx: &mpsc::SyncSender<R<u32>>,
     input_name: Option<&str>,
     output_name: Option<&str>,
@@ -594,7 +594,7 @@ unsafe fn run(
                         let rms = (power / count as f32).sqrt();
                         m.raw_rms.store(rms.to_bits(), Relaxed);
                         m.filtered_rms.store(rms.to_bits(), Relaxed);
-                        let _ = visual.push((rms * 0.7 + peak * 0.3).clamp(0., 1.));
+                        let _ = visual.try_push((rms * 0.7 + peak * 0.3).clamp(0., 1.));
                         power = 0.;
                         peak = 0.;
                         count = 0;
@@ -726,7 +726,7 @@ impl Native {
         output: Option<String>,
         m: Arc<Metrics>,
         exclusive: bool,
-    ) -> R<(Self, Arc<Metrics>, HeapProducer<f32>, u32)> {
+    ) -> R<(Self, Arc<Metrics>, HeapProd<f32>, u32)> {
         let (producer, consumer) = HeapRb::<f32>::new((RATE / 12) as usize).split();
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
@@ -758,7 +758,7 @@ impl Native {
 unsafe fn run_remote(
     stop: &AtomicBool,
     m: &Metrics,
-    mut q: HeapConsumer<f32>,
+    mut q: HeapCons<f32>,
     tx: &mpsc::SyncSender<R<u32>>,
     name: Option<&str>,
     exclusive: bool,
@@ -830,15 +830,21 @@ unsafe fn run_remote(
         }
         let mut dropped = 0;
         let target = (frames as u64 * RATE as u64).div_ceil(output.rate as u64) as usize + 2;
-        while q.len() > quantum as usize + 4 + 47 {
-            q.pop();
+        let limit = crate::lan::render_queue_limit(
+            quantum as usize,
+            m.low_latency.load(Relaxed) != 0,
+            output.exclusive,
+        );
+        while q.occupied_len() > limit {
+            q.try_pop();
             dropped += 1;
         }
-        m.output_queue.store(q.len() as u32, Relaxed);
-        m.output_queue_max.fetch_max(q.len() as u32, Relaxed);
+        m.output_queue.store(q.occupied_len() as u32, Relaxed);
+        m.output_queue_max
+            .fetch_max(q.occupied_len() as u32, Relaxed);
         m.dropped.fetch_add(dropped, Relaxed);
         m.render_trimmed.fetch_add(dropped, Relaxed);
-        let ready = q.len() >= target;
+        let ready = q.occupied_len() >= target;
         if !ready && playing {
             m.underruns.fetch_add(1, Relaxed);
         }
@@ -858,8 +864,8 @@ unsafe fn run_remote(
         for i in 0..frames as usize {
             let sample = if ready {
                 if !primed {
-                    previous = q.pop().unwrap_or(0.);
-                    next = q.pop().unwrap_or(previous);
+                    previous = q.try_pop().unwrap_or(0.);
+                    next = q.try_pop().unwrap_or(previous);
                     primed = true;
                 }
                 let sample = previous + (next - previous) * phase as f32;
@@ -867,7 +873,7 @@ unsafe fn run_remote(
                 while phase >= 1. {
                     phase -= 1.;
                     previous = next;
-                    next = q.pop().unwrap_or(previous);
+                    next = q.try_pop().unwrap_or(previous);
                 }
                 sample
             } else {
@@ -891,7 +897,7 @@ unsafe fn run_remote(
             ((padding + frames) as u64 * 1_000_000 / output.rate as u64) as u32,
             Relaxed,
         );
-        m.output_queue_after.store(q.len() as u32, Relaxed);
+        m.output_queue_after.store(q.occupied_len() as u32, Relaxed);
         m.wake_mixer();
         m.output_frames.fetch_add(frames as u64, Relaxed);
         if !ready {

@@ -1,10 +1,10 @@
-# Karaoke — 0.29
+# Karaoke — 0.30 (candidata)
 
 Monitor de microfonos nativo para Windows 10 (19041+) y Windows 11 x64, con cliente Android 8.0+ (API 26). WinUI 3, Rust/WASAPI y Android Java. El EXE autocontenido incorpora la APK; no requiere instalador.
 
 ## Uso actual
 
-- Descargar Karaoke.exe desde la Release v0.29 y ejecutarlo.
+- Descargar Karaoke.exe desde la Release estable v0.29 o la prerelease v0.30-rc.1 y ejecutarlo.
 - Activar el microfono de PC o pulsar el QR para conectar hasta cuatro telefonos en la misma LAN privada. Escanear con la app Karaoke o con la camara del telefono para abrir la pagina local de descarga/instalacion.
 - Android muestra los metadatos y la caratula publicados por Windows y puede mantener la captura activa con la pantalla bloqueada. Detener desde la notificacion o la interfaz.
 - El mezclador conserva el nombre personalizado y la sensibilidad por dispositivo. El volumen general de Karaoke permanece al 100%; no se modifica el volumen del sistema. Sensibilidad inicial 20%.
@@ -22,6 +22,10 @@ Requisitos: Rust MSVC, .NET SDK 8, JDK 17, Android build-tools 35, plataforma An
 1. Ejecutar android/build.cmd con las cuatro rutas indicadas en su encabezado, para generar KaraokeMic.apk (firma local de desarrollo).
 2. Ejecutar build.ps1 para generar target/winui-publish/Karaoke.exe.
 3. No incluir claves de firma, archivos de perfiles, target ni binarios generados en Git.
+
+## Validación de 0.30
+
+Migración a ringbuf 0.5.2; reserva de salida LAN y límite de recorte sincronizados; 34 pruebas Rust, Clippy, pruebas Java, USB/WASAPI, cuatro fuentes WebSocket, navegador y emisor UDP sintético aprobados. Metadatos condicionales y mejoras de emparejamiento/persistencia. Ver AUDIT.md. Candidata: quedan pendientes reconexión física Android 0.30, pantalla bloqueada y medición acústica total.
 
 ## Validacion de 0.29
 

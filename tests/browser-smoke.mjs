@@ -52,7 +52,7 @@ try{
   const result=serverOut.match(/PEERS=(\d+) FRAMES=(\d+) FILTERED=([\d.eE+-]+) ERRORS=(\d+)/);
   assert(result&&Number(result[1])===1&&Number(result[2])>4800&&Number(result[3])>0&&Number(result[4])===0,'No valid audio at receiver: '+(result?result[0]:'missing counters')+' meter='+level);
   const counters=serverOut.match(/RECEIVED=(\d+) MISSING=(\d+) LATE=(\d+) UNDERRUNS=(\d+) DROPPED=(\d+) JITTER_MS=(\d+) OUTPUT_MS=(\d+) PLAYED=(\d+) GAP_MAX_MS=(\d+)/);
-  assert(counters&&Number(counters[1])>50&&Number(counters[4])===0&&Number(counters[5])===0&&Number(counters[6])<=30&&Number(counters[8])>0,'Bad low-latency counters');
+  assert(counters&&Number(counters[1])>50&&Number(counters[4])===0&&Number(counters[5])===0&&Number(counters[6])<=30&&Number(counters[8])>0,'Bad low-latency counters: '+(counters?.[0]??'missing'));
   console.log(counters[0]);
   await until(()=>evaluate("document.getElementById('status').textContent==='Sin conectar'"),5000);
   console.log('Chromium: secure context, permission, AudioWorklet, LAN WS/AES-GCM, synthetic capture, meter '+level+', server '+result[0]+', disconnect OK');

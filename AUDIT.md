@@ -34,4 +34,15 @@ Rama: audit/0.30. No se modifica la Release publicada.
 - La persistencia de ganancia todavía puede escribir por movimiento de slider en el dispatcher; se eliminó la espera de I/O bajo el mutex de lecturas, no se introdujo un escritor asíncrono ni debounce sin validar cierre/desconexión.
 - Firma Android sigue siendo la clave de desarrollo existente para mantener actualizaciones; una distribución amplia requiere una estrategia de firma de producción. La distribución HTTP local requiere LAN confiable; audio y metadatos autenticados/cifrados. No hay identidad individual criptográfica más allá de la clave compartida de sesión.
 - Cliente web y diagnósticos antiguos no son el flujo publicado; no se reejecutaron todos sus bancos. No es una auditoría formal exhaustiva de todas las dependencias y dispositivos.
-- No publicar automáticamente v0.30 como Release estable hasta reproducir las pruebas físicas pendientes.
+- No publicar v0.30 como Release estable hasta reproducir las pruebas físicas pendientes. La publicación candidata se mantiene separada de v0.29.
+
+## Segunda pasada — corrección de dependencia y regresión de audio
+
+- Migración de ringbuf 0.3.3 a 0.5.2, conservando capacidades y formato de los buffers. Consulta OSV de 164 paquetes Rust y ZXing 3.5.3: 0 avisos devueltos (no equivale a ausencia absoluta de vulnerabilidades).
+- La primera ejecución del navegador reveló descartes de salida: el mezclador solicitaba una reserva mayor que el límite de recorte WASAPI. Se unificó la fórmula de reserva y se acotó el excedente a un bloque de 1 ms. Nueva prueba de límites.
+- Final: 34 pruebas Rust aprobadas, Clippy estricto. Java: remuestreo 44.1 kHz (1.44M muestras), PCM negativo, enlaces privados y QR rotados/invertidos aprobados.
+- WASAPI USB real, antes de la corrección específica de salida LAN: 3 ms captura exclusiva, período compartido de salida 10 ms, sin descartes ni underruns en régimen estable. Siete verificaciones de configuración simultánea, cambios de entrada/salida, cierre de puertos y nuevas sesiones aprobadas.
+- Cuatro emisores WebSocket: 4800 bloques recibidos en cada modo, cero descartes de salida, cero underruns y errores; modo normal 4760 reproducidos/0 faltantes, rápido 4800 reproducidos/6 faltantes. Navegador Brave con captura sintética: 815 recibidos, 800 reproducidos, 0 faltantes/tardíos/underruns/descartes. Se verificó desconexión.
+- Emisor sintético del protocolo Android (1000 datagramas de 3 ms): 3000 bloques recibidos, 2994 reproducidos, 126 faltantes de playout, 0 tardíos, 0 underruns, 0 descartes, 0 errores; autenticación de identidad y ACK verificados. No es prueba física Android ni certifica continuidad acústica.
+- EXE final: QR independiente, APK embebida exacta, cerrar QR conserva LAN, detener libera TCP/UDP, configuración y mezclador aprobados.
+- Motorola: continúa bloqueado por keyguard; no se elude el bloqueo. No se afirma validación física de captura/reconexión 0.30 ni supresión acústica o latencia total. v0.30-rc.1 es candidata, v0.29 permanece estable.

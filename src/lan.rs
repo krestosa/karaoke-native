@@ -10,7 +10,7 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce, Tag,
 };
 use rand::{rngs::OsRng, RngCore};
-use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
+use ringbuf::{traits::*, HeapCons, HeapProd, HeapRb};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
@@ -24,6 +24,32 @@ use std::{
 };
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 const FRAME: usize = 48;
+pub(crate) fn render_reserve(quantum: usize, low: bool, exclusive: bool) -> usize {
+    if low || exclusive {
+        (quantum.max(FRAME * 2) + if exclusive { 4 } else { FRAME }).min(FRAME * 40)
+    } else {
+        (quantum + FRAME * 5).clamp(FRAME * 15, FRAME * 50)
+    }
+}
+pub(crate) fn render_queue_limit(quantum: usize, low: bool, exclusive: bool) -> usize {
+    // One final whole producer block may cross the target by at most FRAME-1.
+    render_reserve(quantum, low, exclusive) + FRAME - 1
+}
+#[cfg(test)]
+#[test]
+fn render_limit_accepts_all_valid_producer_reserves() {
+    for quantum in [96, 144, 160, 480, 960] {
+        for low in [false, true] {
+            for exclusive in [false, true] {
+                let target = render_reserve(quantum, low, exclusive);
+                let limit = render_queue_limit(quantum, low, exclusive);
+                assert!(limit >= target - 1 + FRAME);
+                assert!(target >= quantum);
+                assert!(limit < 4000);
+            }
+        }
+    }
+}
 pub const FRAME_MS: u32 = 1;
 const FAST_MIN: usize = 6;
 const FAST_MAX: usize = 20;
@@ -314,8 +340,8 @@ fn network(
     stop: Arc<AtomicBool>,
     count: Arc<AtomicUsize>,
     m: Arc<Metrics>,
-    (mut out, replacements): (HeapProducer<f32>, Receiver<HeapProducer<f32>>),
-    mut history: HeapProducer<f32>,
+    (mut out, replacements): (HeapProd<f32>, Receiver<HeapProd<f32>>),
+    mut history: HeapProd<f32>,
     sources: Sources,
 ) {
     let _timing = RealtimeTiming::new();
@@ -377,18 +403,8 @@ fn network(
         // Drive production from the WASAPI consumption clock, not an independent
         // wall timer. Keep one callback plus half a block ready; never free-run.
         let quantum = m.output_quantum.load(Relaxed) as usize;
-        let desired = if low || m.exclusive_output.load(Relaxed) != 0 {
-            (quantum.max(FRAME * 2)
-                + if m.exclusive_output.load(Relaxed) != 0 {
-                    4
-                } else {
-                    48
-                })
-            .min(FRAME * 40)
-        } else {
-            (quantum + FRAME * 5).clamp(FRAME * 15, FRAME * 50)
-        };
-        if out.len() < desired {
+        let desired = render_reserve(quantum, low, m.exclusive_output.load(Relaxed) != 0);
+        if out.occupied_len() < desired {
             let mut raw = [0.0; FRAME];
             let mut filtered = [0.0; FRAME];
             let mut active = 0usize;
@@ -439,7 +455,7 @@ fn network(
                 rms_filtered += b * b;
                 peak = peak.max(b.abs());
                 n += 1;
-                if out.push(b).is_err() {
+                if out.try_push(b).is_err() {
                     dropped += 1;
                 }
             }
@@ -451,7 +467,7 @@ fn network(
                 m.raw_rms
                     .store((rms_raw / n as f32).sqrt().to_bits(), Relaxed);
                 m.filtered_rms.store(rms.to_bits(), Relaxed);
-                let _ = history.push((rms * 0.7 + peak * 0.3).clamp(0., 1.));
+                let _ = history.try_push((rms * 0.7 + peak * 0.3).clamp(0., 1.));
                 rms_raw = 0.;
                 rms_filtered = 0.;
                 peak = 0.;
@@ -813,14 +829,14 @@ fn serve(stream: TcpStream, state: Shared) {
 }
 pub struct Lan {
     pub output: RemoteOutput,
-    pub history: HeapConsumer<f32>,
+    pub history: HeapCons<f32>,
     pub url: String,
     pub pairing_url: String,
     web_url: String,
     pub peers: Arc<AtomicUsize>,
     pub sources: Sources,
     pub media: media::Feed,
-    replacements: mpsc::Sender<HeapProducer<f32>>,
+    replacements: mpsc::Sender<HeapProd<f32>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
@@ -1072,7 +1088,7 @@ pub fn loopback_test() -> Result<(), String> {
     };
     send(&mut sockets, 0, 120)?;
     let mut max = 0.0f32;
-    while let Some(v) = lan.history.pop() {
+    while let Some(v) = lan.history.try_pop() {
         max = max.max(v);
     }
     let count = lan.peers.load(Relaxed);

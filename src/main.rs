@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 mod audio;
 mod dsp;
+use ringbuf::traits::Consumer;
 #[allow(dead_code)]
 mod lan;
 mod native_audio;
@@ -116,7 +117,7 @@ fn main() {
                 let processed = m.metrics.processed.load(Relaxed);
                 let errors = m.metrics.errors.load(Relaxed);
                 let mut bars = 0;
-                while m.history.pop().is_some() {
+                while m.history.try_pop().is_some() {
                     bars += 1;
                 }
                 println!("frames={frames} processed={processed} visual_bars={bars} errors={errors} underruns={} dropped={} queue_ms={}",m.metrics.underruns.load(Relaxed),m.metrics.dropped.load(Relaxed),m.metrics.output_queue.load(Relaxed)*1000/48000);

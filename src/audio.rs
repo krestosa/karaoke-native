@@ -3,7 +3,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
 };
-use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
+use ringbuf::{traits::*, HeapCons, HeapProd, HeapRb};
 use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     Arc, OnceLock,
@@ -83,7 +83,7 @@ pub struct Monitor {
     _output: Option<Stream>,
     _native: Option<crate::native_audio::Native>,
     pub metrics: Arc<Metrics>,
-    pub history: HeapConsumer<f32>,
+    pub history: HeapCons<f32>,
     pub rate: u32,
 }
 impl Monitor {
@@ -181,8 +181,8 @@ impl Monitor {
 fn capture<T: SizedSample>(
     d: &Device,
     c: &StreamConfig,
-    mut p: HeapProducer<f32>,
-    mut visual: HeapProducer<f32>,
+    mut p: HeapProd<f32>,
+    mut visual: HeapProd<f32>,
     m: Arc<Metrics>,
 ) -> Result<Stream, String>
 where
@@ -211,7 +211,7 @@ where
                     processed += 1;
                     let v = guard.process(sample);
                     {
-                        if p.push(v).is_err() {
+                        if p.try_push(v).is_err() {
                             dropped += 1;
                         }
                         power += v * v;
@@ -221,7 +221,7 @@ where
                             let rms = (power / count as f32).sqrt();
                             m.raw_rms.store(rms.to_bits(), Relaxed);
                             m.filtered_rms.store(rms.to_bits(), Relaxed);
-                            let _ = visual.push((rms * 0.7 + peak * 0.3).clamp(0.0, 1.0));
+                            let _ = visual.try_push((rms * 0.7 + peak * 0.3).clamp(0.0, 1.0));
                             power = 0.0;
                             peak = 0.0;
                             count = 0;
@@ -257,7 +257,7 @@ fn local_queue_target_is_one_period_plus_margin() {
 fn render<T: SizedSample + FromSample<f32>>(
     d: &Device,
     c: &StreamConfig,
-    mut q: HeapConsumer<f32>,
+    mut q: HeapCons<f32>,
     m: Arc<Metrics>,
     ir: u32,
     or: u32,
@@ -314,37 +314,38 @@ fn render<T: SizedSample + FromSample<f32>>(
             // Prime on the first regular callback; don't inherit its backlog.
             let regular = quantum <= (ir as usize / 100) * 3 / 2;
             if !output_clocked && !primed {
-                if (regular || callbacks >= 3) && q.len() >= target {
+                if (regular || callbacks >= 3) && q.occupied_len() >= target {
                     let mut stale = 0;
-                    while q.len() > target {
-                        q.pop();
+                    while q.occupied_len() > target {
+                        q.try_pop();
                         stale += 1;
                     }
                     m.startup_trimmed.fetch_add(stale, Relaxed);
                     primed = true;
                 }
-            } else if q.len() > limit {
+            } else if q.occupied_len() > limit {
                 let keep = if output_clocked {
                     target * 2
                 } else {
                     target + period
                 };
-                while q.len() > keep {
-                    q.pop();
+                while q.occupied_len() > keep {
+                    q.try_pop();
                     dropped += 1;
                 }
             }
-            m.output_queue.store(q.len() as u32, Relaxed);
+            m.output_queue.store(q.occupied_len() as u32, Relaxed);
             let drift = if output_clocked {
                 0.0
             } else {
-                ((q.len() as f64 - target as f64) / target as f64 * 0.01).clamp(-0.004, 0.004)
+                ((q.occupied_len() as f64 - target as f64) / target as f64 * 0.01)
+                    .clamp(-0.004, 0.004)
             };
             let step = ir as f64 / or as f64 * (1.0 + drift);
             for frame in data.chunks_exact_mut(channels) {
-                if !started && (output_clocked || primed) && q.len() >= target {
-                    prev = q.pop().unwrap_or(0.0);
-                    next = q.pop().unwrap_or(0.0);
+                if !started && (output_clocked || primed) && q.occupied_len() >= target {
+                    prev = q.try_pop().unwrap_or(0.0);
+                    next = q.try_pop().unwrap_or(0.0);
                     frac = 0.0;
                     started = true;
                 }
@@ -354,7 +355,7 @@ fn render<T: SizedSample + FromSample<f32>>(
                     while frac >= 1.0 {
                         frac -= 1.0;
                         prev = next;
-                        match q.pop() {
+                        match q.try_pop() {
                             Some(v) => next = v,
                             None => {
                                 started = false;
@@ -379,7 +380,7 @@ fn render<T: SizedSample + FromSample<f32>>(
                 // Do not repeatedly re-prime an endpoint with an insufficient margin.
                 local_extra = (local_extra + (period / 2).max(4)).min(period * 2);
             }
-            m.output_queue_after.store(q.len() as u32, Relaxed);
+            m.output_queue_after.store(q.occupied_len() as u32, Relaxed);
             if output_clocked {
                 m.wake_mixer();
             }
@@ -410,7 +411,7 @@ impl RemoteOutput {
         output: Option<&Device>,
         gain: f32,
         exclusive: bool,
-    ) -> Result<(Self, HeapProducer<f32>), String> {
+    ) -> Result<(Self, HeapProd<f32>), String> {
         let m = Arc::new(Metrics::default());
         m.set_gain(gain);
         Self::start_with_metrics(output, exclusive, m)
@@ -426,7 +427,7 @@ impl RemoteOutput {
         output: Option<&Device>,
         exclusive: bool,
         m: Arc<Metrics>,
-    ) -> Result<(Self, HeapProducer<f32>), String> {
+    ) -> Result<(Self, HeapProd<f32>), String> {
         m.exclusive_output.store(0, Relaxed);
         m.native_backend.store(0, Relaxed);
         m.output_quantum.store(0, Relaxed);
