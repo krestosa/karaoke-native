@@ -515,6 +515,8 @@ unsafe fn run(
                 capture.ReleaseBuffer(frames).map_err(err)?;
                 return Err("Paquete WASAPI sin datos".into());
             }
+            let mut processed = 0u64;
+            let mut dropped = 0u64;
             for i in 0..frames as usize {
                 let sample = if silent {
                     0.
@@ -536,15 +538,10 @@ unsafe fn run(
                 resampler.push(sample, |v| {
                     if bridge.q.len() >= limit {
                         bridge.q.pop_front();
-                        if settled {
-                            m.dropped.fetch_add(1, Relaxed);
-                            m.capture_dropped.fetch_add(1, Relaxed);
-                        } else {
-                            m.startup_trimmed.fetch_add(1, Relaxed);
-                        }
+                        dropped += 1;
                     }
                     bridge.q.push_back(v);
-                    m.processed.fetch_add(1, Relaxed);
+                    processed += 1;
                     power += v * v;
                     peak = peak.max(v.abs());
                     count += 1;
@@ -558,6 +555,15 @@ unsafe fn run(
                         count = 0;
                     }
                 });
+            }
+            m.processed.fetch_add(processed, Relaxed);
+            if dropped != 0 {
+                if settled {
+                    m.dropped.fetch_add(dropped, Relaxed);
+                    m.capture_dropped.fetch_add(dropped, Relaxed);
+                } else {
+                    m.startup_trimmed.fetch_add(dropped, Relaxed);
+                }
             }
             m.frames.fetch_add(frames as u64, Relaxed);
             capture.ReleaseBuffer(frames).map_err(err)?;

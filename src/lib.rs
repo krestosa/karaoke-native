@@ -145,12 +145,16 @@ fn result(r: Result<(), String>) -> *mut c_char {
 pub extern "C" fn karaoke_new() -> *mut Engine {
     Box::into_raw(Box::new(Engine::new()))
 }
+/// # Safety
+/// `p` must be null or a live engine returned by `karaoke_new`, released only once.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_free(p: *mut Engine) {
     if !p.is_null() {
         drop(Box::from_raw(p));
     }
 }
+/// # Safety
+/// `p` must be null or an owned result string returned by this library, released only once.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_string_free(p: *mut c_char) {
     if !p.is_null() {
@@ -158,6 +162,8 @@ pub unsafe extern "C" fn karaoke_string_free(p: *mut c_char) {
     }
 }
 // Caller owns the bounded output array; no JSON, allocation or mutex on this path.
+/// # Safety
+/// `p` must be null or a live, exclusively accessed engine; non-null `out` must be writable for `len.min(512)` floats.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_wave(p: *mut Engine, out: *mut f32, len: usize) -> usize {
     if p.is_null() || out.is_null() || len == 0 {
@@ -165,10 +171,14 @@ pub unsafe extern "C" fn karaoke_wave(p: *mut Engine, out: *mut f32, len: usize)
     }
     (&mut *p).wave(std::slice::from_raw_parts_mut(out, len.min(512)))
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_snapshot(p: *mut Engine) -> *mut c_char {
     string((&mut *p).snapshot())
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_pc(p: *mut Engine, on: i32) -> *mut c_char {
     let e = &mut *p;
@@ -179,6 +189,8 @@ pub unsafe extern "C" fn karaoke_pc(p: *mut Engine, on: i32) -> *mut c_char {
         Ok(())
     })
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_lan(p: *mut Engine, on: i32) -> *mut c_char {
     let e = &mut *p;
@@ -189,10 +201,14 @@ pub unsafe extern "C" fn karaoke_lan(p: *mut Engine, on: i32) -> *mut c_char {
         Ok(())
     })
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_controls(p: *mut Engine, id: u64, g: f32) -> *mut c_char {
     result((&mut *p).controls(id, g))
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
     let e = &mut *p;
@@ -201,6 +217,8 @@ pub unsafe extern "C" fn karaoke_fast(p: *mut Engine, on: i32) {
         l.output.metrics.low_latency.store(on as u32, Relaxed);
     }
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_devices(p: *mut Engine, refresh: i32) -> *mut c_char {
     let e = &mut *p;
@@ -214,6 +232,8 @@ pub unsafe extern "C" fn karaoke_devices(p: *mut Engine, refresh: i32) -> *mut c
         json!({"inputs":e.inputs.iter().map(audio::name).collect::<Vec<_>>(),"outputs":e.outputs.iter().map(audio::name).collect::<Vec<_>>(),"input":e.input,"output":e.output}),
     )
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_select(p: *mut Engine, i: usize, o: usize) -> *mut c_char {
     let e = &mut *p;
@@ -227,6 +247,8 @@ pub unsafe extern "C" fn karaoke_select(p: *mut Engine, i: usize, o: usize) -> *
         Ok(())
     })
 }
+/// # Safety
+/// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_qr(p: *mut Engine) -> *mut c_char {
     let e = &mut *p;

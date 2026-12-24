@@ -2,6 +2,8 @@ package com.karaoke.mic;
 import android.content.Context;
 import android.media.*;
 import android.os.Process;
+import android.os.Build;
+import android.net.wifi.WifiManager;
 import android.os.SystemClock;
 import java.net.*;
 import java.nio.*;
@@ -86,11 +88,23 @@ final class MicSender implements Runnable {
     @Override public void run(){
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         AudioRecord record=null;Thread ackThread=null;String failure=null;
+        WifiManager.WifiLock wifiLock=null;
+        boolean lowLatencyWifi=false;
         try{
             InetAddress address=InetAddress.getByName(host);
             if(!address.isSiteLocalAddress())throw new IllegalArgumentException("Solo LAN privada");
             DatagramSocket udp=new DatagramSocket();socket=udp;udp.connect(address,port);
             udp.setSendBufferSize(8192);
+            if(Build.VERSION.SDK_INT>=29){
+                try{
+                    WifiManager wifi=(WifiManager)context.getSystemService(Context.WIFI_SERVICE);
+                    if(wifi!=null){
+                        wifiLock=wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY,"KaraokeMic:live");
+                        wifiLock.acquire();
+                        lowLatencyWifi=wifiLock.isHeld();
+                    }
+                }catch(RuntimeException e){android.util.Log.w("KaraokeMic","Wi-Fi low latency unavailable",e);}
+            }
             byte[] challenge=handshake(udp);
             if(stop)return;
             int min=AudioRecord.getMinBufferSize(48000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);
@@ -110,6 +124,11 @@ final class MicSender implements Runnable {
             Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
             short[] frame=new short[240];byte[] plain=new byte[480];
             ByteBuffer pcm=ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN);
+            byte[] data=new byte[16+plain.length+16],nonce=new byte[12];
+            ByteBuffer header=ByteBuffer.wrap(data);
+            header.put(magic("KMD2")).put(challenge);
+            ByteBuffer nonceBuffer=ByteBuffer.wrap(nonce);nonceBuffer.put(challenge);
+            DatagramPacket packet=new DatagramPacket(data,data.length);
             int seq=0;long lastUI=0;double energy=0;long count=0;
             while(!stop&&seq<0x7ffffffe){
                 int offset=0;
@@ -119,15 +138,17 @@ final class MicSender implements Runnable {
                 }
                 if(stop)break;
                 pcm.clear();for(short v:frame){pcm.putShort(v);double x=v/32768.0;energy+=x*x;count++;}
-                byte[] cipher=crypt(c,Cipher.ENCRYPT_MODE,challenge,seq,plain);
-                byte[] data=ByteBuffer.allocate(16+cipher.length).put(magic("KMD2")).put(challenge).putInt(seq).put(cipher).array();
+                nonceBuffer.putInt(8,seq);
+                header.putInt(12,seq);
+                c.init(Cipher.ENCRYPT_MODE,key,new GCMParameterSpec(128,nonce));
+                if(c.doFinal(plain,0,plain.length,data,16)!=plain.length+16)throw new IllegalStateException("Tamaño de cifrado inválido");
                 synchronized(sendTimes){sendTimes[seq&255]=SystemClock.elapsedRealtimeNanos();}
-                sent=seq+1;send(udp,data);seq++;
+                sent=seq+1;udp.send(packet);seq++;
                 long now=SystemClock.elapsedRealtime();
                 if(now-lastAck>5000)throw new IllegalStateException("Sin confirmación de la PC");
                 if(now-lastUI>=1000){
                     int level=(int)Math.max(0,Math.min(100,(20*Math.log10(Math.max(0.000001,Math.sqrt(energy/Math.max(1,count))))+60)*100/60));
-                    String status=(acknowledged>=0?"En directo":"Conectando…")+" | UDP | PCM 48 kHz | búfer Android "+String.format(java.util.Locale.US,"%.1f",buffer/48.0)+" ms | RTT "+String.format(java.util.Locale.US,"%.1f",rtt)+" ms | enviados "+seq;
+                    String status=(acknowledged>=0?"En directo":"Conectando…")+" | UDP | PCM 48 kHz | búfer Android "+String.format(java.util.Locale.US,"%.1f",buffer/48.0)+" ms | RTT "+String.format(java.util.Locale.US,"%.1f",rtt)+" ms | enviados "+seq+" | Wi-Fi LL "+(lowLatencyWifi?"activo":"no disponible");
                     android.util.Log.i("KaraokeMic",status);listener.update(status,level);
                     energy=0;count=0;lastUI=now;
                 }
@@ -135,6 +156,7 @@ final class MicSender implements Runnable {
         }catch(Exception e){if(!stop)failure=e.getMessage()==null?"Conexión interrumpida":e.getMessage();}
         finally{
             stop=true;DatagramSocket s=socket;if(s!=null)s.close();
+            if(wifiLock!=null&&wifiLock.isHeld())wifiLock.release();
             if(record!=null){try{record.stop();}catch(Exception ignored){}active=null;record.release();}
             if(ackThread!=null)try{ackThread.join(500);}catch(InterruptedException ignored){}
             listener.ended(failure);
