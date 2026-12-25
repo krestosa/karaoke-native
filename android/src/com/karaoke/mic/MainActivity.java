@@ -202,7 +202,7 @@ public final class MainActivity extends Activity {
         playing.update(current.track);
         String message=current.status;
         boolean live=message.startsWith("En directo");
-        connected=live;state.setText(live?"En directo":"Conectando…");
+        connected=live;state.setText(live?"En directo":message.startsWith("Reconectando")?"Reconectando…":"Conectando…");
         int first=message.indexOf(" | ");
         metrics.setText(first>=0?message.substring(first+3).replace(" | "," · "):message);
     }

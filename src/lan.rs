@@ -59,7 +59,7 @@ const MAX_PEERS: usize = 4;
 const PORT: u16 = 43822;
 const ORIGIN: &str = "https://krestosa.github.io";
 const PAGE: &str = "https://krestosa.github.io/karaoke-mic/";
-fn lan_address() -> Result<Ipv4Addr, String> {
+pub(crate) fn lan_address() -> Result<Ipv4Addr, String> {
     let s = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     s.connect("192.0.2.1:9").map_err(|e| e.to_string())?;
     match s.local_addr().map_err(|e| e.to_string())? {
@@ -515,6 +515,7 @@ fn open(c: &Aes256Gcm, challenge: &[u8; 8], seq: u32, bytes: &[u8]) -> Option<Ve
 // fresh challenge, preventing a replay from creating a new session.
 struct UdpPeer {
     identity: Option<Arc<profiles::Identity>>,
+    auth_wire: Option<Vec<u8>>,
     challenge: [u8; 8],
     hello: [u8; 8],
     seen: Instant,
@@ -591,6 +592,7 @@ fn native_udp(socket: UdpSocket, state: Shared) {
                 OsRng.fill_bytes(&mut challenge);
                 UdpPeer {
                     identity: None,
+                    auth_wire: None,
                     challenge,
                     hello,
                     seen: now,
@@ -617,21 +619,29 @@ fn native_udp(socket: UdpSocket, state: Shared) {
             continue;
         }
         if (28..=512).contains(&n) && &buf[..4] == b"KMA2" {
-            let Some(auth) = open(&c, &p.challenge, u32::MAX, &buf[12..n]) else {
-                continue;
-            };
-            let identity = if auth.is_empty() {
-                None
+            if p.slot.is_some() {
+                // An exact retransmission needs no additional public-key verification.
+                if p.auth_wire.as_deref() != Some(&buf[12..n]) {
+                    continue;
+                }
             } else {
-                let Some(d) = profiles::phone(&auth) else {
+                let Some(auth) = open(&c, &p.challenge, u32::MAX, &buf[12..n]) else {
                     continue;
                 };
-                Some(Arc::new(d))
-            };
-            if p.slot.is_none() {
+                let identity = if auth.is_empty() {
+                    None
+                } else {
+                    let Some(d) =
+                        profiles::authenticated_phone(&auth, &state.key, &p.hello, &p.challenge)
+                    else {
+                        continue;
+                    };
+                    Some(Arc::new(d))
+                };
                 let Some(guard) = slot(&state.active, MAX_PEERS) else {
                     continue;
                 };
+                p.auth_wire = Some(buf[12..n].to_vec());
                 p.slot = Some(guard);
                 p.identity = identity;
                 p.id = state.ids.fetch_add(1, Relaxed);
@@ -835,6 +845,7 @@ fn serve(stream: TcpStream, state: Shared) {
     }
 }
 pub struct Lan {
+    pub(crate) bound_ip: Ipv4Addr,
     pub output: RemoteOutput,
     pub history: HeapCons<f32>,
     pub url: String,
@@ -973,6 +984,7 @@ impl Lan {
             }
         }));
         Ok(Self {
+            bound_ip: ip,
             output,
             history,
             url,
@@ -1372,6 +1384,42 @@ mod tests {
         assert_ne!(old_ch, new_ch);
         assert!(!auth(client, &old_ch, true));
         assert!(auth(client, &new_ch, true));
+        // Signed identity is checked by the actual UDP handshake, not just the parser.
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let (signed, challenge) = connect(80);
+        let signing = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let name = "QA signed phone";
+        let signature: Signature = signing.sign(&profiles::proof_message(
+            &key, &[80; 8], &challenge, id, name,
+        ));
+        let identity = serde_json::json!({"id":id,"name":name,"pk":hex::encode(signing.verifying_key().to_sec1_point(false).as_bytes()),"sig":hex::encode(signature.to_der().as_bytes())});
+        let mut wire = b"KMA2".to_vec();
+        wire.extend(challenge);
+        wire.extend(encrypt(
+            &c,
+            &challenge,
+            u32::MAX,
+            identity.to_string().as_bytes(),
+        ));
+        signed.send(&wire).unwrap();
+        assert_eq!(signed.recv(&mut response).unwrap(), 28);
+        assert_eq!(&response[..4], b"KMO2");
+        assert_eq!(
+            open(&c, &challenge, u32::MAX - 1, &response[12..28]).as_deref(),
+            Some(&[][..])
+        );
+        signed.send(&wire).unwrap();
+        assert_eq!(signed.recv(&mut response).unwrap(), 28);
+        let mut audio = b"KMD2".to_vec();
+        audio.extend(challenge);
+        audio.extend(0u32.to_be_bytes());
+        audio.extend(encrypt(&c, &challenge, 0, &[0; 96]));
+        signed.send(&audio).unwrap();
+        let packet = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let identity = packet.identity.unwrap();
+        assert!(identity.key.starts_with("android-key:"));
+        assert_eq!(identity.name, name);
     }
     #[test]
     fn late_authenticated_packet_keeps_peer_alive_without_rewinding() {

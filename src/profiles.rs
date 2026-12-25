@@ -34,6 +34,60 @@ pub fn phone(data: &[u8]) -> Option<Identity> {
         name: name.into(),
     })
 }
+// A signed profile is identified by possession of its private key, not a claimed UUID.
+pub(crate) fn proof_message(
+    key: &[u8; 32],
+    hello: &[u8; 8],
+    challenge: &[u8; 8],
+    id: &str,
+    name: &str,
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut message = b"Karaoke/device/v1\0".to_vec();
+    message.extend(Sha256::digest(key));
+    message.extend(hello);
+    message.extend(challenge);
+    message.extend(id.as_bytes());
+    message.extend(name.as_bytes());
+    message
+}
+pub fn authenticated_phone(
+    data: &[u8],
+    key: &[u8; 32],
+    hello: &[u8; 8],
+    challenge: &[u8; 8],
+) -> Option<Identity> {
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+    use sha2::{Digest, Sha256};
+    let legacy = phone(data)?;
+    let value: Value = serde_json::from_slice(data).ok()?;
+    if value.get("pk").is_none() && value.get("sig").is_none() {
+        return Some(legacy);
+    }
+    let public = value["pk"].as_str()?;
+    let sig = value["sig"].as_str()?;
+    if public.len() != 130 || !(16..=144).contains(&sig.len()) {
+        return None;
+    }
+    let public = hex::decode(public).ok()?;
+    if public.first() != Some(&4) {
+        return None;
+    }
+    let verify = VerifyingKey::from_sec1_bytes(&public).ok()?;
+    let sig = Signature::from_der(&hex::decode(sig).ok()?).ok()?;
+    let message = proof_message(
+        key,
+        hello,
+        challenge,
+        value["id"].as_str()?,
+        value["name"].as_str()?,
+    );
+    verify.verify(&message, &sig).ok()?;
+    Some(Identity {
+        key: format!("android-key:{}", hex::encode(Sha256::digest(&public))),
+        name: legacy.name,
+    })
+}
 fn path() -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
@@ -197,6 +251,58 @@ fn corrupt_profile_entries_do_not_poison_valid_profiles() {
     assert_eq!(map["ok"]["alias"], "USB");
     assert!(decode_profiles(b"invalid").is_empty());
     assert!(decode_profiles(&vec![b' '; PROFILE_LIMIT as usize + 1]).is_empty());
+}
+#[cfg(test)]
+#[test]
+fn signed_device_proof_is_bound_to_session_and_identity() {
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    let signing = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let name = "QA phone";
+    let key = [11; 32];
+    let hello = [12; 8];
+    let challenge = [13; 8];
+    let message = proof_message(&key, &hello, &challenge, id, name);
+    let signature: Signature = signing.sign(&message);
+    let public = signing.verifying_key().to_sec1_point(false);
+    let mut value = json!({"id":id,"name":name,"pk":hex::encode(public.as_bytes()),"sig":hex::encode(signature.to_der().as_bytes())});
+    let auth = |v: &Value, k: &[u8; 32], h: &[u8; 8], c: &[u8; 8]| {
+        authenticated_phone(v.to_string().as_bytes(), k, h, c)
+    };
+    let verified = auth(&value, &key, &hello, &challenge).unwrap();
+    assert!(verified.key.starts_with("android-key:"));
+    assert_eq!(verified.name, name);
+    assert!(auth(&value, &[14; 32], &hello, &challenge).is_none());
+    assert!(auth(&value, &key, &[14; 8], &challenge).is_none());
+    assert!(auth(&value, &key, &hello, &[14; 8]).is_none());
+    value["name"] = json!("Other");
+    assert!(auth(&value, &key, &hello, &challenge).is_none());
+    value["name"] = json!(name);
+    value["id"] = json!("12345678-1234-1234-1234-123456789abd");
+    assert!(auth(&value, &key, &hello, &challenge).is_none());
+    value["id"] = json!(id);
+    value.as_object_mut().unwrap().remove("sig");
+    assert!(auth(&value, &key, &hello, &challenge).is_none());
+    value.as_object_mut().unwrap().remove("pk");
+    assert!(auth(&value, &key, &hello, &challenge)
+        .unwrap()
+        .key
+        .starts_with("android:"));
+}
+#[cfg(test)]
+#[test]
+fn java_device_proof_interoperates() {
+    // Public test vector produced by tests/DeviceProofTest.java (JDK 17).
+    let value = json!({"id":"12345678-1234-1234-1234-123456789abc","name":"QA phone","pk":"0477261bbe43deb2ddf99861aed106fd451645774fb3bd64a5e638493d8eeaf817e0c8a65d6f87884e80f3e076cb1e4b5719bac22792a089a561b3a46ac701208d","sig":"3046022100a772222d29b9c4edbab68706658c074ac6f724f04fabab6507cfeb69274acb88022100b42785a1c92946b1a4ea94a069bf3089255212ad6cde8d75596617d52efae030"});
+    assert!(
+        authenticated_phone(value.to_string().as_bytes(), &[11; 32], &[12; 8], &[13; 8])
+            .unwrap()
+            .key
+            .starts_with("android-key:")
+    );
+    assert!(
+        authenticated_phone(value.to_string().as_bytes(), &[11; 32], &[12; 8], &[14; 8]).is_none()
+    );
 }
 #[cfg(test)]
 #[test]

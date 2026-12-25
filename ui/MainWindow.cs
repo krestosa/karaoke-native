@@ -18,7 +18,8 @@ namespace Karaoke;
 public sealed class MainWindow : Window
 {
     readonly Engine engine=new();
-    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer profileTimer;
+    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer profileTimer,networkTimer;
+    readonly System.Net.NetworkInformation.NetworkAddressChangedEventHandler networkChanged;
     bool profileSaving,profileDirty;
     readonly Grid root=new();
     readonly TitleBar titleBar=new(){Title="Karaoke"};
@@ -78,6 +79,20 @@ public sealed class MainWindow : Window
                 if(!r.Ok&&!closed)await Error(r.Error??"No se pudo guardar la sensibilidad. Vuelve a ajustar el control para reintentar.");
             }finally{profileSaving=false;if(!closed&&profileDirty){profileTimer.Stop();profileTimer.Start();}}
         };
+        networkTimer=DispatcherQueue.CreateTimer();networkTimer.Interval=TimeSpan.FromMilliseconds(750);networkTimer.IsRepeating=false;
+        networkTimer.Tick+=async(_,_)=>{
+            if(closed||!snapshot.Lan)return;
+            var r=engine.RecheckLAN();
+            if(!r.Changed)return;
+            qrWindow?.Close();
+            Refresh();
+            if(r.Ok){
+                engine.Media(mediaJson);
+                await Error("Cambió la dirección de la PC. El servidor Wi-Fi se reinició con una clave nueva. Escanea el nuevo QR.");
+            }else await Error("Wi-Fi detenido por cambio de red. "+r.Error+" Vuelve a conectar por QR.");
+        };
+        var dispatcher=DispatcherQueue;
+        networkChanged=(_,_)=>dispatcher.TryEnqueue(()=>{if(!closed){networkTimer.Stop();networkTimer.Start();}});
         var shell=new Grid();shell.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});shell.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
         shell.Children.Add(titleBar);Grid.SetRow(root,1);shell.Children.Add(root);Content=shell;
         ExtendsContentIntoTitleBar=true;SetTitleBar(titleBar);
@@ -133,7 +148,8 @@ public sealed class MainWindow : Window
             ApplyAccent();Refresh();
             if(!SetWindowSubclass(hwnd,nativeProc,TimerId,0)||SetTimer(hwnd,TimerId,20,IntPtr.Zero)==0)throw new InvalidOperationException("No se pudo iniciar el reloj de audio.");
         };
-        Closed+=(_,_)=>{closed=true;profileTimer.Stop();var saved=Engine.FlushProfiles();if(!saved.Ok)System.Diagnostics.Debug.WriteLine(saved.Error);qrWindow?.Close();media.Dispose();KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged+=networkChanged;
+        Closed+=(_,_)=>{closed=true;System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged-=networkChanged;networkTimer.Stop();profileTimer.Stop();var saved=Engine.FlushProfiles();if(!saved.Ok)System.Diagnostics.Debug.WriteLine(saved.Error);qrWindow?.Close();media.Dispose();KillTimer(hwnd,TimerId);RemoveWindowSubclass(hwnd,nativeProc,TimerId);system.ColorValuesChanged-=ColorChanged;engine.Dispose();};
     }
     IntPtr NativeWindowProc(IntPtr h,uint msg,nuint w,IntPtr l,nuint id,nuint data){
         if(msg==EnterSizeMove)moving=true;
@@ -463,6 +479,6 @@ public sealed class MainWindow : Window
         }
         void Labels(){sensitivityLabel.Text=$"Sensibilidad  {sensitivity.Value:P0}";}
         static double Level(float x)=>x<=.001?0:Math.Clamp((20*Math.Log10(x)+60)/60,0,1);
-        public void Update(Mic m){mic=m;title.Text=m.Name;device.Text=m.Device;state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);updating=true;sensitivity.Value=m.Gain;updating=false;Labels();}
+        public void Update(Mic m){mic=m;title.Text=m.Name;device.Text=m.Device+(m.Key.StartsWith("android-key:",StringComparison.Ordinal)?" · Identidad verificada":m.Id!=0?" · Identidad sin firma":"");state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);updating=true;sensitivity.Value=m.Gain;updating=false;Labels();}
     }
 }

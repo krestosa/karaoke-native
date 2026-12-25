@@ -63,10 +63,13 @@ try:
     sh("am start -W -a android.intent.action.VIEW -d '"+u.geturl()+"' -n com.karaoke.mic/.MainActivity")
     root=wait(lambda: (r if any(n.get("content-desc")=="Activar micrófono" for n in r.iter("node")) else None) if (r:=ui()) is not None else None)
     assert tap(root,"Activar micrófono")
-    first=wait(lambda:next((s for s in read(snapshot,e)["sources"] if s["id"]!=0 and s["key"].startswith("android:")),None))
+    first=wait(lambda:next((s for s in read(snapshot,e)["sources"] if s["id"]!=0 and s["key"].startswith(("android:", "android-key:"))),None))
     model=sh("getprop","ro.product.model").strip()
     assert model[:20].casefold() in first["device"].casefold(),first["device"]
     print("REAL_PHONE_MODEL=PASS",first["device"],flush=True)
+    if "--require-signed" in sys.argv:
+        assert first["key"].startswith("android-key:"), "Expected signed phone identity"
+        print("SIGNED_PHONE_IDENTITY=PASS",flush=True)
     if phase=="write":
         alias="QA móvil".encode();ok(rename,e,first["id"],alias,len(alias))
         ok(controls,e,first["id"],0.0)

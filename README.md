@@ -10,6 +10,8 @@ Monitor de microfonos nativo para Windows 10 (19041+) y Windows 11 x64, con clie
 - El mezclador conserva el nombre personalizado y la sensibilidad por dispositivo. El volumen general de Karaoke permanece al 100%; no se modifica el volumen del sistema. Sensibilidad inicial 20%.
 - La salida WASAPI compartida permite reproducir musica externa junto con USB y Wi-Fi. La captura USB puede usar modo exclusivo. El filtro de proteccion atenúa tonos sostenidos y picos, pero no garantiza eliminar todo acople.
 - El QR usa una ventana nativa independiente; cerrar la ventana del QR no detiene LAN. Detener Wi-Fi o cerrar Karaoke libera los servidores.
+- Candidata 0.30.3: recuperación acotada de una sesión autenticada interrumpida; ante cambio de IP de Windows se reinicia LAN con una clave nueva y se solicita otro QR.
+- Los teléfonos actualizados firman el emparejamiento con una clave individual de Android Keystore. Los perfiles firmados son nuevos: conserva los perfiles antiguos en disco, pero vuelve a asignar el alias y la sensibilidad una vez. Los clientes anteriores son compatibles y aparecen sin firma.
 
 ## Redes y seguridad
 

@@ -38,7 +38,7 @@ public final class CaptureService extends Service {
             wake.setReferenceCounted(false);wake.acquire();
             current=this;lastEnd=null;
             sender=new MicSender(this,host,port,secret,new MicSender.Listener(){
-                public void update(String text,int level){main.post(()->{if(current==CaptureService.this&&!stopping){status=text;changed();}});}
+                public void update(String text,int level){main.post(()->{if(current==CaptureService.this&&!stopping){boolean changedPhase=!status.split(" \\| ",2)[0].equals(text.split(" \\| ",2)[0]);status=text;if(changedPhase)getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());changed();}});}
                 public void ended(String error){main.post(()->{if(current==CaptureService.this)end(error);});}
             });
             media=new MediaClient(host,port,secret,t->main.post(()->{if(current==this&&!stopping){track=t;getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());changed();}}));
@@ -50,8 +50,8 @@ public final class CaptureService extends Service {
         PendingIntent open=PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop=PendingIntent.getService(this,2,new Intent(this,CaptureService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle("Karaoke · Micrófono activo")
-            .setContentText(track==null?"Transmitiendo a la PC":track.title+(track.artist.isEmpty()?"":" · "+track.artist))
+            .setContentTitle(status.startsWith("En directo")?"Karaoke · Micrófono activo":status.startsWith("Reconectando")?"Karaoke · Reconectando":"Karaoke · Conectando")
+            .setContentText(!status.startsWith("En directo")?"Esperando confirmación de la PC":track==null?"Transmitiendo a la PC":track.title+(track.artist.isEmpty()?"":" · "+track.artist))
             .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE).setOngoing(true)
             .setContentIntent(open).addAction(new Notification.Action.Builder(null,"Detener",stop).build());
         if(track!=null&&track.art!=null)b.setLargeIcon(track.art);

@@ -389,6 +389,46 @@ pub unsafe extern "C" fn karaoke_pc(p: *mut Engine, on: i32) -> *mut c_char {
         e.exclusive_output,
     ))
 }
+// Recheck only on a network-change notification, not on the render path.
+fn lan_recheck_needed(bound: std::net::Ipv4Addr, selected: Option<std::net::Ipv4Addr>) -> bool {
+    selected != Some(bound)
+}
+#[test]
+fn lan_recheck_on_changed_or_missing_private_ip() {
+    use std::net::Ipv4Addr;
+    let old = Ipv4Addr::new(192, 168, 1, 3);
+    assert!(!lan_recheck_needed(old, Some(old)));
+    assert!(lan_recheck_needed(old, Some(Ipv4Addr::new(192, 168, 1, 4))));
+    assert!(lan_recheck_needed(old, None));
+}
+/// # Safety
+/// Same live, exclusively accessed engine contract as karaoke_lan.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_lan_recheck(p: *mut Engine) -> *mut c_char {
+    let e = &mut *p;
+    let Some(old) = e.lan.as_ref() else {
+        return string(json!({"ok":true,"changed":false}));
+    };
+    let selected = lan::lan_address();
+    if !lan_recheck_needed(old.bound_ip, selected.as_ref().ok().copied()) {
+        return string(json!({"ok":true,"changed":false}));
+    }
+    // Invalidate the previous key and close its sockets before creating another session.
+    e.lan = None;
+    let result = selected.and_then(|_| {
+        e.configure(
+            e.monitor.is_some(),
+            true,
+            e.input,
+            e.output,
+            e.exclusive_output,
+        )
+    });
+    string(match result {
+        Ok(()) => json!({"ok":true,"changed":true}),
+        Err(error) => json!({"ok":false,"changed":true,"error":error}),
+    })
+}
 /// # Safety
 /// `p` must point to a live engine returned by `karaoke_new`, with exclusive access for the call.
 #[no_mangle]

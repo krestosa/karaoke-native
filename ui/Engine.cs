@@ -23,6 +23,8 @@ internal sealed class Engine : IDisposable
     public Snapshot Snapshot()=>Read<Snapshot>(karaoke_snapshot(handle));
     public Result PC(bool on)=>Read<Result>(karaoke_pc(handle,on?1:0));
     public Result LAN(bool on)=>Read<Result>(karaoke_lan(handle,on?1:0));
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_lan_recheck(IntPtr p);
+    public Result RecheckLAN()=>Read<Result>(karaoke_lan_recheck(handle));
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_controls_live(IntPtr p,ulong id,float gain);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_profiles_flush();
     public Result Set(Mic mic)=>Read<Result>(karaoke_controls_live(handle,mic.Id,mic.Gain));
@@ -39,7 +41,7 @@ internal sealed class Engine : IDisposable
     public void Media(byte[] data){if(handle!=IntPtr.Zero)karaoke_media(handle,data,(nuint)data.Length);}
     public void Dispose(){if(handle!=IntPtr.Zero){karaoke_free(handle);handle=IntPtr.Zero;}}
 }
-internal sealed class Result { public bool Ok{get;set;} public string? Error{get;set;} }
+internal sealed class Result { public bool Ok{get;set;} public bool Changed{get;set;} public string? Error{get;set;} }
 internal sealed class Mic
 {
     public ulong Id{get;set;} public string Name{get;set;}=""; public bool Active{get;set;}
