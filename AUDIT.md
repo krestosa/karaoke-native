@@ -98,3 +98,35 @@ Base 5b70054e1db5df8db8eff8559da12684b97eb64e. Sin nuevas dependencias, cambios 
 - HTTP: plazo total de escritura de respuesta de 3 s, con prueba de vencimiento que no escribe datos; Android limita el plazo de lectura de respuesta de metadatos a 3 s además de los timeouts individuales. Conexión TCP tiene su propio plazo. No se interponen estos límites en UDP.
 - Validación final: 55 pruebas Rust (28+27), Clippy estricto, fmt, regresiones Python de perfiles y concurrencia, firma APK v2/v3, compilación Release Windows. Microbenchmark interno anterior de descifrado/cola/mezcla: mediana 313 ns por datagrama de 3 ms en ambos bancos; no incluye red física, captura, WASAPI ni todos los costes de autenticación/recepción. No es medición de latencia total.
 - APK 0.30.5 versionCode 35 SHA-256 59B77B3A095D726604276BCF202DEEE983054D775E87DD84C4E80414050FAA34; EXE SHA-256 38F413B42B090203ADFECBE24A303A03E522CB9E78911E13E110E673D59E71AB. Windows Audio está en ejecución pero no enumeró endpoints presentes; no se certifica reproducción física sin cortes, latencia acústica ni captura con pantalla bloqueada. Se conserva la Release estable y los binarios locales anteriores; esta compilación es candidata.
+
+## Octava pasada — estrés sintético de continuidad LAN
+
+Base c11b362. Se agregan únicamente bancos de prueba bajo cfg(test) en src/lan_synthetic_tests.rs; la ruta de producción y los binarios publicados no cambian.
+
+Ejecutar con la APK candidata 0.30.5 incorporada:
+`cargo test --release --locked --offline --lib synthetic_tests -- --ignored --nocapture --test-threads=1`.
+
+### Reloj virtual determinista
+
+Ocho escenarios de 60 s cada uno (480 s virtuales, 26 minutos-fuente), PCM sintético no estacionario, paquetes de 144 muestras / 3 ms y bloques de 48 muestras / 1 ms. Se ejecuta Peer real y se modela la cadencia de producción/consumo con render_reserve real. Se descartan 500 ms iniciales y finales de las métricas por fuente. No se abre micrófono ni salida física.
+
+| Escenario | Fuentes | Cuanto salida (ms) | Bloques válidos | Faltantes | Rebuffer | Silencios | Tardíos | Recortados | Cola jitter máx. (ms) | Racha faltante máx. (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Limpio | 1 | 3 | 59001 | 0 | 0 | 0 | 0 | 0 | 6 | 0 |
+| Jitter 0–4 ms | 1 | 3 | 59001 | 0 | 0 | 0 | 0 | 0 | 9 | 0 |
+| Jitter 0–4 ms | 4 | 3 | 236004 | 0 | 0 | 0 | 0 | 0 | 9 | 0 |
+| Jitter 0–4 ms, salida compartida | 4 | 10 | 236000 | 0 | 0 | 0 | 0 | 0 | 23 | 0 |
+| Deriva ±200 ppm + jitter | 4 | 3 | 235965 | 9 | 30 | 36 | 9 | 6 | 21 | 15 |
+| Pérdida aislada (1 datagrama cada 500) | 4 | 3 | 235536 | 456 | 12 | 16 | 0 | 0 | 15 | 9 |
+| Pérdida consecutiva (2 cada 500) | 4 | 3 | 235047 | 912 | 45 | 349 | 0 | 0 | 18 | 15 |
+| Pausa periódica 25 ms + ráfaga | 4 | 3 | 235509 | 228 | 267 | 419 | 228 | 201 | 27 | 21 |
+
+Faltantes = tick de ocultamiento; rebuffer = tick sin reproducción de la fuente; silencios = bloques de fuente prácticamente nulos, no silencios necesariamente de la mezcla. Racha = faltantes más rebuffer consecutivos por fuente. Los contadores son por fuente agregados, excepto máximos. Todos los casos: cero underruns del modelo de render, cola de salida 4 ms (cuanto 3 ms) u 11 ms (cuanto 10 ms). Los cuatro casos sin pérdida/deriva exigen cero faltantes, rebuffer, silencios, tardíos y recortes. Los casos adversos conservan los límites de cola y son diagnósticos, no se declaran libres de cortes.
+
+### UDP y mezclador reales
+
+Dos ejecuciones independientes de ocho segundos en Windows: cuatro clientes UDP cifrados AES-GCM, handshake real, paquetes de 3 ms con variación alternada de 0/4 ms y reordenamiento, receptor native_udp real, network real, DSP y ring buffer real, consumidor virtual de 144 muestras cada 3 ms. Puerto loopback efímero; no se expone LAN ni se abre dispositivo físico. Ventana de contadores de 6999 ms, cada ejecución: 27984 bloques recibidos, 27996 reproducidos, 0 faltantes, 0 tardíos, 0 muestras de underrun, 0 callbacks silenciosos, 0 descartes de salida, máximo 192 muestras (4 ms) en cola, 4 fuentes activas. La diferencia entre recibidos y reproducidos corresponde a los límites temporales de los contadores y datos en cola, no es una medida de pérdidas. Resultados idénticos en ambas ejecuciones. El banco exige operación y colas acotadas; la planificación real del host puede variar, por eso los contadores de diagnóstico se publican.
+
+Se ensayó una variante que retenía hasta dos bloques extra ante cola vacía. En pausa de 25 ms redujo silencios 419→339, pero elevó recortes 201→294; se descartó íntegramente. No se incrementó la reserva ni se aceptó una regresión de latencia para ocultar cortes.
+
+Validación: 55 pruebas de regresión Rust aprobadas (28+27), dos bancos sintéticos aprobados y repetidos, fmt y Clippy estricto aprobados. No se necesitó acceso al teléfono, aceptar diálogos ni mover el mouse. No se mide latencia acústica ni jitter de Wi-Fi físico; 4 ms de cola de salida no equivalen a latencia total de 4 ms. No se garantiza ausencia de cortes con pérdidas reales, deriva prolongada ni interrupciones de radio.

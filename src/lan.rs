@@ -1368,6 +1368,9 @@ pub fn native_test_server() -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "lan_synthetic_tests.rs"]
+mod synthetic_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
