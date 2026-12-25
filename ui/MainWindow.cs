@@ -421,7 +421,7 @@ public sealed class MainWindow : Window
     void OpenMixer(){
         if(mixerOpen){mixerFlyout?.Hide();return;}
         mixerCards=new StackPanel{Orientation=Orientation.Horizontal,Spacing=12};
-        var scroll=new ScrollViewer{HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollMode=ScrollMode.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=mixerCards,MaxWidth=565};
+        var scroll=new ScrollViewer{HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollMode=ScrollMode.Enabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Content=mixerCards,MaxWidth=565,MaxHeight=420};
         var panel=new StackPanel{Spacing=12};panel.Children.Add(new TextBlock{Text="Mezclador",FontSize=17,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});panel.Children.Add(scroll);
         mixerOpen=true;RefreshMixer();
         mixerFlyout=FlyoutFor(panel);mixerFlyout.Closed+=(_,_)=>{mixerOpen=false;cards.Clear();mixerCards=null;};mixerFlyout.ShowAt(mixerButton);
@@ -449,8 +449,8 @@ public sealed class MainWindow : Window
     sealed class Card{
         public Border Root{get;}
         public string Key=>mic.Key;
-        readonly TextBlock state,sensitivityLabel,title,device,feedback;
-        readonly ProgressBar meter;readonly Slider sensitivity;readonly Engine engine;Mic mic;
+        readonly TextBlock state,sensitivityLabel,volumeLabel,title,device,feedback;
+        readonly ProgressBar meter;readonly Slider sensitivity,volume;readonly Engine engine;Mic mic;
         bool updating;
         public Card(Mic m,Engine e,Action scheduleSave){
             mic=m;engine=e;var stack=new StackPanel{Width=205,Spacing=5};
@@ -462,7 +462,9 @@ public sealed class MainWindow : Window
             rename.IsEnabled=!string.IsNullOrEmpty(m.Key);
             var save=new Button{Content="Guardar nombre",IsEnabled=rename.IsEnabled};
             stack.Children.Add(rename);stack.Children.Add(save);
-            stack.Children.Add(Text("Volumen  100 %",12));
+            volumeLabel=Text("",12);volume=new Slider{Minimum=0,Maximum=1,StepFrequency=.01,Value=m.Volume,IsThumbToolTipEnabled=false};
+            stack.Children.Add(volumeLabel);stack.Children.Add(volume);
+            AutomationProperties.SetName(volume,m.Name+" volumen");
             sensitivityLabel=Text("",12);sensitivity=new Slider{Minimum=0,Maximum=1,StepFrequency=.01,Value=m.Gain,IsThumbToolTipEnabled=false};
             stack.Children.Add(sensitivityLabel);stack.Children.Add(sensitivity);
             meter=new ProgressBar{Minimum=0,Maximum=1,Height=4};stack.Children.Add(meter);
@@ -471,6 +473,7 @@ public sealed class MainWindow : Window
             AutomationProperties.SetName(sensitivity,m.Name+" sensibilidad");
             AutomationProperties.SetName(meter,"Nivel de entrada");
             save.Click+=(_,_)=>{var r=engine.Rename(mic.Id,rename.Text);feedback.Text=r.Ok?"Nombre guardado.":r.Error??"No se pudo guardar";feedback.Visibility=Visibility.Visible;};
+            volume.ValueChanged+=(_,_)=>{if(updating)return;mic.Volume=(float)volume.Value;var r=engine.Volume(mic);if(!r.Ok){feedback.Text=r.Error??"No se pudo aplicar";feedback.Visibility=Visibility.Visible;}else scheduleSave();Labels();};
             sensitivity.ValueChanged+=(_,_)=>{if(updating)return;mic.Gain=(float)sensitivity.Value;var r=engine.Set(mic);if(!r.Ok){feedback.Text=r.Error??"No se pudo aplicar";feedback.Visibility=Visibility.Visible;}else scheduleSave();Labels();};
             if(m.Id!=0&&m.Key.StartsWith("android-key:",StringComparison.Ordinal)){
                 var block=new Button{Content="Bloquear hasta reiniciar Wi-Fi"};
@@ -483,8 +486,8 @@ public sealed class MainWindow : Window
             if(Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush",out var bg)&&bg is Brush brush)Root.Background=brush;
             if(Application.Current.Resources.TryGetValue("CardStrokeColorDefaultBrush",out var br)&&br is Brush border)Root.BorderBrush=border;
         }
-        void Labels(){sensitivityLabel.Text=$"Sensibilidad  {sensitivity.Value:P0}";}
+        void Labels(){volumeLabel.Text=$"Volumen  {volume.Value:P0}";sensitivityLabel.Text=$"Sensibilidad  {sensitivity.Value:P0}";}
         static double Level(float x)=>x<=.001?0:Math.Clamp((20*Math.Log10(x)+60)/60,0,1);
-        public void Update(Mic m){mic=m;title.Text=m.Name;device.Text=m.Device+(m.Key.StartsWith("android-key:",StringComparison.Ordinal)?" · Identidad verificada":m.Id!=0?" · Identidad sin firma":"");state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);updating=true;sensitivity.Value=m.Gain;updating=false;Labels();}
+        public void Update(Mic m){mic=m;title.Text=m.Name;device.Text=m.Device+(m.Key.StartsWith("android-key:",StringComparison.Ordinal)?" · Identidad verificada":m.Id!=0?" · Identidad sin firma":"");state.Text=m.Active?"Activo":"Inactivo";meter.Value=Level(m.Raw);updating=true;sensitivity.Value=m.Gain;volume.Value=m.Volume;updating=false;Labels();}
     }
 }

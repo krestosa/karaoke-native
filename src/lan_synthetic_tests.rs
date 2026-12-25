@@ -306,6 +306,7 @@ fn synthetic_udp_to_mixer() {
     let (visual, _history) = HeapRb::<f32>::new(512).split();
     let (_replace, incoming) = mpsc::channel();
     let registry: Sources = Arc::new(Mutex::new(BTreeMap::new()));
+    let volume_controls = registry.clone();
     let (s, c, metrics) = (stop.clone(), count.clone(), m.clone());
     let mixer = thread::spawn(move || {
         network(
@@ -411,6 +412,7 @@ fn synthetic_udp_to_mixer() {
         let mut silent = 0u64;
         let mut max_queue = 0usize;
         let mut snapshot = [0u64; 4];
+        let mut muted_callbacks = 0;
         let read = || {
             [
                 sink_m.received.load(Relaxed),
@@ -425,7 +427,20 @@ fn synthetic_udp_to_mixer() {
             if tick == 167 {
                 snapshot = read();
             }
+            if tick == 2450 {
+                let sources = volume_controls.lock().unwrap();
+                assert_eq!(sources.len(), 4);
+                sources
+                    .values()
+                    .next()
+                    .unwrap()
+                    .volume
+                    .store(0f32.to_bits(), Relaxed);
+            }
             if tick == 2500 {
+                for source in volume_controls.lock().unwrap().values() {
+                    source.volume.store(0f32.to_bits(), Relaxed);
+                }
                 let end = read();
                 for (total, before) in snapshot.iter_mut().zip(end) {
                     *total = before.saturating_sub(*total);
@@ -444,6 +459,11 @@ fn synthetic_udp_to_mixer() {
                 }
             }
             sink_m.wake_mixer();
+            if (2510..2650).contains(&tick) {
+                assert_eq!(empty, 0);
+                assert_eq!(peak, 0., "mute must silence actual mixed PCM");
+                muted_callbacks += 1;
+            }
             if measure {
                 underruns += empty;
                 if peak < 1e-7 {
@@ -451,6 +471,8 @@ fn synthetic_udp_to_mixer() {
                 }
             }
         }
+        assert_eq!(muted_callbacks, 140);
+        println!("LAN_VOLUME_MUTE_PCM=PASS callbacks={muted_callbacks}");
         (snapshot, underruns, silent, max_queue)
     });
     let _timing = RealtimeTiming::new();

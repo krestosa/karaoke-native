@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -180,15 +180,18 @@ pub struct Source {
     pub identity: Option<Arc<profiles::Identity>>,
     pub metrics: Metrics,
     pub customized: AtomicBool,
+    pub volume: AtomicU32,
 }
 pub type Sources = Arc<Mutex<BTreeMap<u64, Arc<Source>>>>;
 impl Source {
     fn new(m: &Metrics, identity: Option<Arc<profiles::Identity>>) -> Self {
         let metrics = Metrics::default();
         metrics.set_gain(identity.as_ref().map_or(0.2, |d| profiles::get(&d.key).1));
+        let volume = identity.as_ref().map_or(1., |d| profiles::volume(&d.key));
         Self {
             identity,
             metrics,
+            volume: AtomicU32::new(volume.to_bits()),
             customized: AtomicBool::new(m.independent_sources.load(Relaxed) != 0),
         }
     }
@@ -213,6 +216,7 @@ struct Peer {
     low_latency: bool,
     source: Option<Arc<Source>>,
     guard: crate::dsp::FeedbackGuard,
+    volume: f32,
 }
 impl Peer {
     fn new(p: &Packet) -> Self {
@@ -236,6 +240,7 @@ impl Peer {
             low_latency: false,
             source: None,
             guard: crate::dsp::FeedbackGuard::new(),
+            volume: 1.,
         }
     }
     fn set_low_latency(&mut self, low: bool) {
@@ -480,6 +485,7 @@ fn network(
                 if let Ok(mut map) = sources.lock() {
                     map.insert(p.id, source.clone());
                 }
+                peer.volume = f32::from_bits(source.volume.load(Relaxed));
                 peer.source = Some(source);
                 peers.push(peer);
                 peers.last_mut().unwrap()
@@ -506,12 +512,19 @@ fn network(
                 p.set_low_latency(low);
                 let controls = p.source.as_ref().filter(|s| s.customized.load(Relaxed));
                 let gain = controls.map_or(1., |s| f32::from_bits(s.metrics.gain.load(Relaxed)));
+                let volume = p
+                    .source
+                    .as_ref()
+                    .map_or(1., |s| f32::from_bits(s.volume.load(Relaxed)));
+                let step = (volume - p.volume) / FRAME as f32;
                 let mut frame = [0.; FRAME];
                 if let Some(valid) = p.tick(&mut frame) {
                     for i in 0..FRAME {
                         raw[i] += frame[i];
-                        filtered[i] += p.guard.process(frame[i]) * gain;
+                        p.volume += step;
+                        filtered[i] += p.guard.process(frame[i]) * gain * p.volume;
                     }
+                    p.volume = volume;
                     active += 1;
                     if let Some(s) = p.source.as_ref() {
                         let level =
@@ -519,7 +532,7 @@ fn network(
                         s.metrics.raw_rms.store(level.to_bits(), Relaxed);
                         s.metrics
                             .filtered_rms
-                            .store((level * gain).to_bits(), Relaxed);
+                            .store((level * gain * volume).to_bits(), Relaxed);
                     }
                     m.late.fetch_add(std::mem::take(&mut p.evicted), Relaxed);
                     if !valid {

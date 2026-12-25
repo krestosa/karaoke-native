@@ -29,6 +29,8 @@ internal sealed class Engine : IDisposable
     public Result Revoke(ulong id)=>Read<Result>(karaoke_revoke(handle,id));
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_controls_live(IntPtr p,ulong id,float gain);
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_profiles_flush();
+    [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_volume(IntPtr p,ulong id,float volume);
+    public Result Volume(Mic mic)=>Read<Result>(karaoke_volume(handle,mic.Id,mic.Volume));
     public Result Set(Mic mic)=>Read<Result>(karaoke_controls_live(handle,mic.Id,mic.Gain));
     public static Result FlushProfiles()=>Read<Result>(karaoke_profiles_flush());
     [DllImport("karaoke_engine.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr karaoke_rename(IntPtr p,ulong id,byte[] data,nuint len);
@@ -48,7 +50,7 @@ internal sealed class Mic
 {
     public ulong Id{get;set;} public string Name{get;set;}=""; public bool Active{get;set;}
     public string Device{get;set;}=""; public string Key{get;set;}="";
-    public float Gain{get;set;}
+    public float Gain{get;set;} public float Volume{get;set;}=1;
     public float Raw{get;set;} public float Filtered{get;set;}
 }
 internal sealed class Snapshot

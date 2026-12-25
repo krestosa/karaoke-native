@@ -128,7 +128,7 @@ fn load_profiles() -> BTreeMap<String, Value> {
 }
 struct ProfileStore {
     saved: BTreeMap<String, Value>,
-    pending: BTreeMap<String, f32>,
+    pending: BTreeMap<String, (Option<f32>, Option<f32>)>,
 }
 fn store() -> &'static Mutex<ProfileStore> {
     static STORE: OnceLock<Mutex<ProfileStore>> = OnceLock::new();
@@ -147,7 +147,7 @@ pub fn get(key: &str) -> (Option<String>, f32) {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        s.pending.get(key).copied().unwrap_or_else(|| {
+        s.pending.get(key).and_then(|p| p.0).unwrap_or_else(|| {
             v["sensitivity"]
                 .as_f64()
                 .filter(|n| (0.0..=1.0).contains(n))
@@ -155,27 +155,50 @@ pub fn get(key: &str) -> (Option<String>, f32) {
         }),
     )
 }
+pub fn volume(key: &str) -> f32 {
+    let s = store().lock().unwrap_or_else(|e| e.into_inner());
+    s.pending.get(key).and_then(|p| p.1).unwrap_or_else(|| {
+        s.saved
+            .get(key)
+            .and_then(|v| v["volume"].as_f64())
+            .filter(|n| (0.0..=1.0).contains(n))
+            .unwrap_or(1.) as f32
+    })
+}
 pub fn stage_gain(key: &str, gain: f32) -> Result<(), String> {
+    stage(key, Some(gain), None)
+}
+pub fn stage_volume(key: &str, volume: f32) -> Result<(), String> {
+    stage(key, None, Some(volume))
+}
+fn stage(key: &str, gain: Option<f32>, volume: Option<f32>) -> Result<(), String> {
     let mut s = store().lock().map_err(|_| "Configuración no disponible")?;
     if !s.pending.contains_key(key) && s.pending.len() >= 256 {
         return Err("Demasiados perfiles".into());
     }
-    s.pending.insert(key.into(), gain);
+    let p = s.pending.entry(key.into()).or_default();
+    if gain.is_some() {
+        p.0 = gain;
+    }
+    if volume.is_some() {
+        p.1 = volume;
+    }
     Ok(())
 }
 pub fn flush() -> Result<(), String> {
     update_many(&[])
 }
 pub fn update(key: &str, alias: Option<&str>, gain: Option<f32>) -> Result<(), String> {
-    update_many(&[(key, alias, gain)])
+    update_many(&[(key, alias, gain, None)])
 }
 pub fn update_selection(input: &str, output: &str) -> Result<(), String> {
     update_many(&[
-        ("selection:input", Some(input), None),
-        ("selection:output", Some(output), None),
+        ("selection:input", Some(input), None, None),
+        ("selection:output", Some(output), None, None),
     ])
 }
-fn update_many(changes: &[(&str, Option<&str>, Option<f32>)]) -> Result<(), String> {
+type Change<'a> = (&'a str, Option<&'a str>, Option<f32>, Option<f32>);
+fn update_many(changes: &[Change<'_>]) -> Result<(), String> {
     // Serialize writers, but do not block audio-thread profile reads on filesystem I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().map_err(|_| "Configuración no disponible")?;
@@ -201,9 +224,9 @@ fn update_many(changes: &[(&str, Option<&str>, Option<f32>)]) -> Result<(), Stri
     // Merge with the latest committed disk state, not an earlier process's snapshot.
     let mut s = read_profiles(&p)?;
     let mut changed = false;
-    for (key, alias, gain) in pending
+    for (key, alias, gain, volume) in pending
         .iter()
-        .map(|(k, g)| (k.as_str(), None, Some(*g)))
+        .map(|(k, (g, v))| (k.as_str(), None, *g, *v))
         .chain(changes.iter().copied())
     {
         let old = s.get(key).cloned().unwrap_or_else(|| json!({}));
@@ -213,6 +236,9 @@ fn update_many(changes: &[(&str, Option<&str>, Option<f32>)]) -> Result<(), Stri
         }
         if let Some(g) = gain {
             next["sensitivity"] = json!(g);
+        }
+        if let Some(v) = volume {
+            next["volume"] = json!(v);
         }
         if next == old {
             continue;

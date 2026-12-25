@@ -130,3 +130,8 @@ Dos ejecuciones independientes de ocho segundos en Windows: cuatro clientes UDP 
 Se ensayó una variante que retenía hasta dos bloques extra ante cola vacía. En pausa de 25 ms redujo silencios 419→339, pero elevó recortes 201→294; se descartó íntegramente. No se incrementó la reserva ni se aceptó una regresión de latencia para ocultar cortes.
 
 Validación: 55 pruebas de regresión Rust aprobadas (28+27), dos bancos sintéticos aprobados y repetidos, fmt y Clippy estricto aprobados. No se necesitó acceso al teléfono, aceptar diálogos ni mover el mouse. No se mide latencia acústica ni jitter de Wi-Fi físico; 4 ms de cola de salida no equivalen a latencia total de 4 ms. No se garantiza ausencia de cortes con pérdidas reales, deriva prolongada ni interrupciones de radio.
+## 0.30.6 — control de volumen por micrófono
+
+- Volumen independiente de sensibilidad, 0–100%, para micrófono PC y fuentes LAN. Valor anterior predeterminado 100%; perfiles identificados guardan ambos controles con el mismo mecanismo diferido y atómico. La fuente local usa producto de sensibilidad y volumen con suavizado existente. LAN suaviza volumen durante un bloque de 1 ms sin ampliar colas ni cambiar protocolo.
+- 55 pruebas Rust, Clippy, dos bancos sintéticos, persistencia y concurrencia aprobados. Prueba LAN: 27.996 bloques reproducidos, cero faltantes, descartes, underruns o callbacks silenciosos antes del mute; cola de salida 4 ms. Mute de todas las fuentes verificó 140 callbacks de PCM cero sin underruns. El banco también cambia una sola fuente durante la ventana de continuidad.
+- EXE SHA-256 B2D1B1C611C53B60A999336C56028376398315D0F699481AC73A1530744C0EE1. APK 0.30.5 incorporada sin cambios. No se certifica hardware acústico o Wi-Fi físico en esta pasada.

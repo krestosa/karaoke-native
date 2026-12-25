@@ -38,6 +38,7 @@ free=bind("free",[P],None)
 release=bind("string_free",[P],None)
 snapshot=bind("snapshot",[P])
 live=bind("controls_live",[P,C.c_uint64,C.c_float])
+volume=bind("volume",[P,C.c_uint64,C.c_float])
 save=bind("controls",[P,C.c_uint64,C.c_float])
 rename=bind("rename",[P,C.c_uint64,C.c_char_p,C.c_size_t])
 flush=bind("profiles_flush",[])
@@ -54,14 +55,24 @@ try:
     root=Path(os.environ["LOCALAPPDATA"])
     if phase=="deferred":
         file=root/"Karaoke"/"devices.json"
-        for i in range(100):ok(live,e,0,i/100)
+        assert source()["volume"]==1
+        for i in range(100):
+            ok(live,e,0,i/100)
+            ok(volume,e,0,(99-i)/100)
+        assert source()["volume"]==0
+        ok(volume,e,0,.35)
+        assert abs(source()["volume"]-.35)<1e-6
+        assert not read(volume,e,0,1.1)["ok"]
         assert abs(source()["gain"]-.99)<1e-6
         assert not file.exists(),"slider unexpectedly wrote to disk"
         ok(flush)
         assert file.is_file()
         assert abs(json.loads(file.read_text())[source()["key"]]["sensitivity"]-.99)<1e-6
         print("100_LIVE_CHANGES_NO_DISK_UNTIL_FLUSH=PASS")
-    elif phase=="verify":assert abs(source()["gain"]-.99)<1e-6
+    elif phase=="verify":
+        assert abs(source()["gain"]-.99)<1e-6
+        assert abs(source()["volume"]-.35)<1e-6
+        print("VOLUME_PERSISTENCE_INDEPENDENT=PASS")
     elif phase in ("alias","gain"):
         source()
         (root/(phase+".ready")).touch()
@@ -74,4 +85,5 @@ try:
         else:ok(save,e,0,.42)
     elif phase=="merged":
         assert source()["name"]=="Concurrent alias" and abs(source()["gain"]-.42)<1e-6,source()
+        assert abs(source()["volume"]-.35)<1e-6
 finally:free(e)

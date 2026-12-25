@@ -17,6 +17,7 @@ pub struct Engine {
     input: usize,
     output: usize,
     gain: f32,
+    volume: f32,
     local: lan::profiles::Identity,
     fast: bool,
     exclusive_output: bool,
@@ -31,6 +32,7 @@ impl Engine {
             input: 0,
             output: 0,
             gain: 0.2,
+            volume: 1.,
             local: lan::profiles::Identity {
                 key: String::new(),
                 name: String::new(),
@@ -51,6 +53,7 @@ impl Engine {
         }
         e.local = e.local_identity();
         e.gain = lan::profiles::get(&e.local.key).1;
+        e.volume = lan::profiles::volume(&e.local.key);
         e
     }
     fn local_identity(&self) -> lan::profiles::Identity {
@@ -143,6 +146,7 @@ impl Engine {
         if input_changed {
             self.local = self.local_identity();
             self.gain = lan::profiles::get(&self.local.key).1;
+            self.volume = lan::profiles::volume(&self.local.key);
         }
         self.exclusive_output = exclusive;
         let out = output.checked_sub(1).and_then(|n| self.outputs.get(n));
@@ -168,7 +172,7 @@ impl Engine {
             self.monitor = Some(audio::Monitor::start_mode(
                 input.checked_sub(1).and_then(|n| self.inputs.get(n)),
                 out,
-                self.gain,
+                self.gain * self.volume,
                 effective,
             )?);
         }
@@ -208,7 +212,7 @@ impl Engine {
             .0
             .unwrap_or_else(|| local.name.clone());
         let mut sources = vec![
-            json!({"id":0,"name":alias,"device":local.name,"key":local.key,"active":self.monitor.is_some(),"gain":self.gain,"raw":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.raw_rms.load(Relaxed))),"filtered":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.filtered_rms.load(Relaxed)))}),
+            json!({"id":0,"name":alias,"device":local.name,"key":local.key,"active":self.monitor.is_some(),"gain":self.gain,"volume":self.volume,"raw":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.raw_rms.load(Relaxed))),"filtered":self.monitor.as_ref().map_or(0.,|m|f32::from_bits(m.metrics.filtered_rms.load(Relaxed)))}),
         ];
         let mut metrics = json!({});
         if let Some(l) = &self.lan {
@@ -235,7 +239,7 @@ impl Engine {
                         .as_ref()
                         .and_then(|d| lan::profiles::get(&d.key).0)
                         .unwrap_or_else(|| device.clone());
-                    sources.push(json!({"id":id,"name":alias,"device":device,"key":key,"active":true,"gain":f32::from_bits(m.gain.load(Relaxed)),"raw":f32::from_bits(m.raw_rms.load(Relaxed)),"filtered":f32::from_bits(m.filtered_rms.load(Relaxed))}));
+                    sources.push(json!({"id":id,"name":alias,"device":device,"key":key,"active":true,"gain":f32::from_bits(m.gain.load(Relaxed)),"volume":f32::from_bits(s.volume.load(Relaxed)),"raw":f32::from_bits(m.raw_rms.load(Relaxed)),"filtered":f32::from_bits(m.filtered_rms.load(Relaxed))}));
                 }
             }
             let m = &l.output.metrics;
@@ -254,6 +258,32 @@ impl Engine {
         }
         json!({"sources":sources,"pc":self.monitor.is_some(),"lan":self.lan.is_some(),"metrics":metrics,"error":self.monitor.as_ref().is_some_and(|m|m.metrics.errors.load(Relaxed)>0)||self.lan.as_ref().is_some_and(|l|l.output.metrics.errors.load(Relaxed)>0)})
     }
+    fn set_volume(&mut self, id: u64, volume: f32) -> Result<(), String> {
+        if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+            return Err("Volumen fuera de rango".into());
+        }
+        if id == 0 {
+            lan::profiles::stage_volume(&self.local.key, volume)?;
+            self.volume = volume;
+            if let Some(m) = &self.monitor {
+                m.metrics.set_gain(self.gain * volume);
+            }
+            return Ok(());
+        }
+        let l = self.lan.as_ref().ok_or("Wi-Fi inactivo")?;
+        let s = l
+            .sources
+            .lock()
+            .map_err(|_| "Mezclador no disponible")?
+            .get(&id)
+            .cloned()
+            .ok_or("Micrófono desconectado")?;
+        if let Some(d) = &s.identity {
+            lan::profiles::stage_volume(&d.key, volume)?;
+        }
+        s.volume.store(volume.to_bits(), Relaxed);
+        Ok(())
+    }
     fn controls(&mut self, id: u64, gain: f32, deferred: bool) -> Result<(), String> {
         if !gain.is_finite() || !(0.0..=1.0).contains(&gain) {
             return Err("Ajuste fuera de rango".into());
@@ -269,7 +299,7 @@ impl Engine {
             save(&self.local.key)?;
             self.gain = gain;
             if let Some(m) = &self.monitor {
-                m.metrics.set_gain(gain);
+                m.metrics.set_gain(gain * self.volume);
             }
             return Ok(());
         }
@@ -466,6 +496,12 @@ pub unsafe extern "C" fn karaoke_controls(p: *mut Engine, id: u64, g: f32) -> *m
 pub unsafe extern "C" fn karaoke_controls_live(p: *mut Engine, id: u64, g: f32) -> *mut c_char {
     result((&mut *p).controls(id, g, true))
 }
+/// # Safety
+/// Same live, exclusively accessed engine contract as karaoke_controls.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_volume(p: *mut Engine, id: u64, v: f32) -> *mut c_char {
+    result((&mut *p).set_volume(id, v))
+}
 // No engine pointer: safe to run on a dedicated worker.
 #[no_mangle]
 pub extern "C" fn karaoke_profiles_flush() -> *mut c_char {
@@ -525,6 +561,7 @@ pub unsafe extern "C" fn karaoke_devices(p: *mut Engine, refresh: i32) -> *mut c
             .map_or(0, |i| i + 1);
         e.local = e.local_identity();
         e.gain = lan::profiles::get(&e.local.key).1;
+        e.volume = lan::profiles::volume(&e.local.key);
     }
     string(
         json!({"inputs":e.inputs.iter().map(audio::name).collect::<Vec<_>>(),"outputs":e.outputs.iter().map(audio::name).collect::<Vec<_>>(),"input":e.input,"output":e.output}),
