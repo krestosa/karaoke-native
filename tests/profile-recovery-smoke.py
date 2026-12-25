@@ -22,6 +22,12 @@ if len(sys.argv) == 2:
         assert saved["selection:input"]["alias"] == saved["selection:output"]["alias"] == ""
         assert not list(root.glob("*.tmp"))
         print("MALFORMED_PROFILE_RECOVERY_ATOMIC_SELECTION=PASS")
+        for original in (b'{"truncated":', b'[]', b' '*(1024*1024+1)):
+            file.write_bytes(original)
+            subprocess.run([sys.executable,__file__,sys.argv[1],"preserve"],env=env,check=True)
+            assert file.read_bytes()==original
+            assert not list(root.glob("*.tmp"))
+        print("UNREADABLE_PROFILE_NOT_OVERWRITTEN=PASS")
     raise SystemExit(0)
 
 dll = C.CDLL(str(Path(sys.argv[1]).resolve()))
@@ -48,6 +54,10 @@ def ok(f, *args):
     assert result["ok"], result
 e = new()
 try:
+    if sys.argv[2] == "preserve":
+        assert not read(controls,e,0,0.5)["ok"]
+        assert not read(select,e,0,0)["ok"]
+        raise SystemExit(0)
     if sys.argv[2] == "write":
         ok(select, e, 0, 0)
         ok(controls, e, 0, 0.37)

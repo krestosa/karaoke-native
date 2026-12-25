@@ -20,7 +20,8 @@ public final class CaptureService extends Service {
     int port;
     byte[] secret;
     private PowerManager.WakeLock wake;
-    private boolean stopping;
+    private boolean stopping,finished;
+    private Thread captureThread;
     static void changed(){if(observer!=null)observer.run();}
     @Override public IBinder onBind(Intent intent){return null;}
     @Override public int onStartCommand(Intent intent,int flags,int id){
@@ -39,10 +40,10 @@ public final class CaptureService extends Service {
             current=this;lastEnd=null;
             sender=new MicSender(this,host,port,secret,new MicSender.Listener(){
                 public void update(String text,int level){main.post(()->{if(current==CaptureService.this&&!stopping){boolean changedPhase=!status.split(" \\| ",2)[0].equals(text.split(" \\| ",2)[0]);status=text;if(changedPhase)getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());changed();}});}
-                public void ended(String error){main.post(()->{if(current==CaptureService.this)end(error);});}
+                public void ended(String error){main.post(()->{if(!finished){if(!stopping){stopping=true;lastEnd=error==null?"Micrófono detenido":error;}finishCapture();}});}
             });
             media=new MediaClient(host,port,secret,t->main.post(()->{if(current==this&&!stopping){track=t;getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());changed();}}));
-            changed();new Thread(sender,"Karaoke capture").start();
+            captureThread=new Thread(sender,"Karaoke capture");captureThread.start();changed();
         }catch(Exception e){end(e.getMessage()==null?"No se pudo iniciar la captura":e.getMessage());}
         return START_NOT_STICKY;
     }
@@ -50,8 +51,8 @@ public final class CaptureService extends Service {
         PendingIntent open=PendingIntent.getActivity(this,1,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop=PendingIntent.getService(this,2,new Intent(this,CaptureService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle(status.startsWith("En directo")?"Karaoke · Micrófono activo":status.startsWith("Reconectando")?"Karaoke · Reconectando":"Karaoke · Conectando")
-            .setContentText(!status.startsWith("En directo")?"Esperando confirmación de la PC":track==null?"Transmitiendo a la PC":track.title+(track.artist.isEmpty()?"":" · "+track.artist))
+            .setContentTitle(status.startsWith("En directo")?"Karaoke · Micrófono activo":status.startsWith("Reconectando")?"Karaoke · Reconectando":stopping?"Karaoke · Deteniendo":"Karaoke · Conectando")
+            .setContentText(stopping?"Liberando el micrófono":!status.startsWith("En directo")?"Esperando confirmación de la PC":track==null?"Transmitiendo a la PC":track.title+(track.artist.isEmpty()?"":" · "+track.artist))
             .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE).setOngoing(true)
             .setContentIntent(open).addAction(new Notification.Action.Builder(null,"Detener",stop).build());
         if(track!=null&&track.art!=null)b.setLargeIcon(track.art);
@@ -61,9 +62,21 @@ public final class CaptureService extends Service {
         if(stopping)return;stopping=true;lastEnd=error==null?"Micrófono detenido":error;
         if(media!=null){media.stop();media=null;}
         if(sender!=null)sender.stop();
+        // Keep the active-service guard until the capture worker finishes its cleanup.
+        if(captureThread!=null&&captureThread.isAlive()){
+            status="Deteniendo…";getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());changed();return;
+        }
+        finishCapture();
+    }
+    private void finishCapture(){
+        if(finished)return;finished=true;
+        if(media!=null){media.stop();media=null;}
         if(wake!=null&&wake.isHeld())wake.release();
         if(current==this)current=null;
         stopForeground(STOP_FOREGROUND_REMOVE);changed();stopSelf();
     }
-    @Override public void onDestroy(){end(null);super.onDestroy();}
+    @Override public void onDestroy(){
+        if(!finished){end(null);finishCapture();}
+        super.onDestroy();
+    }
 }

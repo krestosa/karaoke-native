@@ -27,7 +27,7 @@ final class MicSender implements Runnable {
     private volatile long lastAck;
     private volatile long lastAuthenticatedAck=-1;
     private volatile int sent,acknowledged=-1;
-    private final long[] sendTimes=new long[256];
+    private final AckWindow sendTimes=new AckWindow();
     private volatile double rtt;
     private volatile float visualLevel;
     float visualLevel(){return visualLevel;}
@@ -94,9 +94,9 @@ final class MicSender implements Runnable {
                     int seq=ByteBuffer.wrap(b,12,4).getInt();
                     if(seq<0||seq>=sent||seq<=acknowledged)continue;
                     if(crypt(c,Cipher.DECRYPT_MODE,challenge,seq|0x80000000,Arrays.copyOfRange(b,16,32)).length!=0)continue;
-                    long start; synchronized(sendTimes){start=sendTimes[seq&255];}
-                    long now=SystemClock.elapsedRealtimeNanos();
-                    if(start!=0&&sent-seq<=256){double ms=(now-start)/1e6;rtt=rtt==0?ms:0.8*rtt+0.2*ms;}
+                    long age=sendTimes.age(seq,SystemClock.elapsedRealtimeNanos());
+                    if(age<0||stop||socket!=s)continue;
+                    double ms=age/1e6;rtt=rtt==0?ms:0.8*rtt+0.2*ms;
                     acknowledged=seq;lastAck=SystemClock.elapsedRealtime();lastAuthenticatedAck=lastAck;
                 }catch(SocketTimeoutException ignored){}catch(javax.crypto.AEADBadTagException ignored){}
             }
@@ -145,9 +145,9 @@ final class MicSender implements Runnable {
         throw new IllegalStateException("No hay un modo de captura PCM compatible");
     }
     @Override public void run(){
-        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         String failure=null;int retries=0;
         try{
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
             while(!stop){
                 long previousAck=lastAuthenticatedAck;
                 try{runAttempt();break;}
@@ -169,7 +169,7 @@ final class MicSender implements Runnable {
     private void runAttempt()throws Exception{
         AudioRecord record=null;Thread ackThread=null;
         sent=0;acknowledged=-1;rtt=0;visualLevel=0;
-        synchronized(sendTimes){Arrays.fill(sendTimes,0);}
+        sendTimes.reset();
         if(stop)return;
         WifiManager.WifiLock wifiLock=null;
         android.media.audiofx.AutomaticGainControl agc=null;
@@ -239,7 +239,7 @@ final class MicSender implements Runnable {
                 header.putInt(12,seq);
                 c.init(Cipher.ENCRYPT_MODE,key,new GCMParameterSpec(128,nonce));
                 if(c.doFinal(plain,0,plain.length,data,16)!=plain.length+16)throw new IllegalStateException("Tamaño de cifrado inválido");
-                synchronized(sendTimes){sendTimes[seq&255]=SystemClock.elapsedRealtimeNanos();}
+                sendTimes.record(seq,SystemClock.elapsedRealtimeNanos());
                 sent=seq+1;udp.send(packet);seq++;
                 long now=SystemClock.elapsedRealtime();
                 if(now-lastAck>5000)throw new java.io.IOException("Sin confirmación de la PC. Comprueba Wi-Fi o escanea otro QR.");
@@ -252,10 +252,18 @@ final class MicSender implements Runnable {
             }
         }finally{
             DatagramSocket s=socket;socket=null;if(s!=null)s.close();
-            if(wifiLock!=null&&wifiLock.isHeld())wifiLock.release();
-            if(agc!=null)agc.release();
-            if(record!=null){try{record.stop();}catch(Exception ignored){}active=null;record.release();}
-            if(ackThread!=null)try{ackThread.join(500);}catch(InterruptedException ignored){}
+            // Each resource is released independently even if an OEM audio effect fails.
+            try{if(wifiLock!=null&&wifiLock.isHeld())wifiLock.release();}catch(RuntimeException e){android.util.Log.w("KaraokeMic","Wi-Fi lock release failed",e);}
+            try{if(agc!=null)agc.release();}catch(RuntimeException e){android.util.Log.w("KaraokeMic","AGC release failed",e);}
+            active=null;
+            if(record!=null){
+                try{record.stop();}catch(RuntimeException ignored){}
+                try{record.release();}catch(RuntimeException e){android.util.Log.w("KaraokeMic","Capture release failed",e);}
+            }
+            if(ackThread!=null)try{
+                ackThread.join(500);
+                if(ackThread.isAlive())throw new IllegalStateException("No se pudo cerrar el receptor de confirmaciones");
+            }catch(InterruptedException e){Thread.currentThread().interrupt();throw e;}
         }
     }
 }

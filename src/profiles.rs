@@ -96,27 +96,35 @@ fn path() -> Option<PathBuf> {
     )
 }
 const PROFILE_LIMIT: u64 = 1024 * 1024;
+#[cfg(test)]
 fn decode_profiles(bytes: &[u8]) -> BTreeMap<String, Value> {
-    if bytes.len() as u64 > PROFILE_LIMIT {
-        return BTreeMap::new();
-    }
-    let mut profiles = serde_json::from_slice::<BTreeMap<String, Value>>(bytes).unwrap_or_default();
-    profiles.retain(|key, value| !key.is_empty() && key.len() <= 1024 && value.is_object());
-    profiles
+    parse_profiles(bytes).unwrap_or_default()
 }
-fn load_profiles() -> BTreeMap<String, Value> {
-    let Some(file) = path().and_then(|p| std::fs::File::open(p).ok()) else {
-        return BTreeMap::new();
+fn parse_profiles(bytes: &[u8]) -> Result<BTreeMap<String, Value>, String> {
+    if bytes.len() as u64 > PROFILE_LIMIT {
+        return Err("Configuración demasiado grande; se conservó el archivo original".into());
+    }
+    let mut profiles = serde_json::from_slice::<BTreeMap<String, Value>>(bytes)
+        .map_err(|_| "Configuración dañada; se conservó el archivo original")?;
+    profiles.retain(|key, value| !key.is_empty() && key.len() <= 1024 && value.is_object());
+    Ok(profiles)
+}
+fn read_profiles(p: &std::path::Path) -> Result<BTreeMap<String, Value>, String> {
+    let file = match std::fs::File::open(p) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("No se pudo leer la configuración: {e}")),
     };
     let mut bytes = Vec::new();
-    if file
-        .take(PROFILE_LIMIT + 1)
+    file.take(PROFILE_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return BTreeMap::new();
-    }
-    decode_profiles(&bytes)
+        .map_err(|e| e.to_string())?;
+    parse_profiles(&bytes)
+}
+fn load_profiles() -> BTreeMap<String, Value> {
+    path()
+        .and_then(|p| read_profiles(&p).ok())
+        .unwrap_or_default()
 }
 struct ProfileStore {
     saved: BTreeMap<String, Value>,
@@ -191,7 +199,7 @@ fn update_many(changes: &[(&str, Option<&str>, Option<f32>)]) -> Result<(), Stri
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     // Merge with the latest committed disk state, not an earlier process's snapshot.
-    let mut s = load_profiles();
+    let mut s = read_profiles(&p)?;
     let mut changed = false;
     for (key, alias, gain) in pending
         .iter()
