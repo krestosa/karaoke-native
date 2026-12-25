@@ -286,6 +286,18 @@ impl Engine {
     }
 }
 /// # Safety
+/// The engine must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn karaoke_revoke(p: *mut Engine, id: u64) -> *mut c_char {
+    result(
+        (&mut *p)
+            .lan
+            .as_ref()
+            .ok_or_else(|| "Wi-Fi inactivo".to_owned())
+            .and_then(|l| l.revoke(id)),
+    )
+}
+/// # Safety
 /// The engine must be live and exclusively accessed; data must be valid for len bytes.
 #[no_mangle]
 pub unsafe extern "C" fn karaoke_rename(

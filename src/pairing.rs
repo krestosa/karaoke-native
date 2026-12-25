@@ -122,16 +122,35 @@ fn response(
     head: bool,
     apk: bool,
 ) -> std::io::Result<()> {
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n", body.len())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut header = Vec::with_capacity(512);
+    write!(header, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n", body.len())?;
     if apk {
         write!(
-            stream,
+            header,
             "Content-Disposition: attachment; filename=\"KaraokeMic.apk\"\r\n"
         )?;
     }
-    stream.write_all(b"\r\n")?;
+    header.extend_from_slice(b"\r\n");
+    write_until(stream, &header, deadline)?;
     if !head {
-        stream.write_all(body)?;
+        write_until(stream, body, deadline)?;
+    }
+    Ok(())
+}
+fn write_until(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -161,6 +180,22 @@ mod tests {
     fn split(output: &[u8]) -> (&str, &[u8]) {
         let i = output.windows(4).position(|b| b == b"\r\n\r\n").unwrap();
         (std::str::from_utf8(&output[..i]).unwrap(), &output[i + 4..])
+    }
+    #[test]
+    fn expired_response_deadline_writes_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(
+            write_until(&mut server, b"late", Instant::now())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        drop(server);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty());
     }
     #[test]
     fn embedded_apk_exact_bytes() {

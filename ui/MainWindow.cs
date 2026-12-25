@@ -472,6 +472,12 @@ public sealed class MainWindow : Window
             AutomationProperties.SetName(meter,"Nivel de entrada");
             save.Click+=(_,_)=>{var r=engine.Rename(mic.Id,rename.Text);feedback.Text=r.Ok?"Nombre guardado.":r.Error??"No se pudo guardar";feedback.Visibility=Visibility.Visible;};
             sensitivity.ValueChanged+=(_,_)=>{if(updating)return;mic.Gain=(float)sensitivity.Value;var r=engine.Set(mic);if(!r.Ok){feedback.Text=r.Error??"No se pudo aplicar";feedback.Visibility=Visibility.Visible;}else scheduleSave();Labels();};
+            if(m.Id!=0&&m.Key.StartsWith("android-key:",StringComparison.Ordinal)){
+                var block=new Button{Content="Bloquear hasta reiniciar Wi-Fi"};
+                ToolTipService.SetToolTip(block,"Desconecta esta identidad firmada durante la sesión actual. Reiniciar Wi-Fi elimina el bloqueo.");
+                block.Click+=(_,_)=>{var r=engine.Revoke(mic.Id);feedback.Text=r.Ok?"Identidad bloqueada en esta sesión.":r.Error??"No se pudo bloquear";feedback.Visibility=Visibility.Visible;};
+                stack.Children.Add(block);
+            }
             Labels();Update(m);
             Root=new Border{Padding=new Thickness(12),CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(1),Child=stack};
             if(Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush",out var bg)&&bg is Brush brush)Root.Background=brush;

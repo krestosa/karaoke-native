@@ -78,7 +78,17 @@ final class MediaClient implements Runnable {
             InetAddress addr=InetAddress.getByName(host);if(!addr.isSiteLocalAddress())throw new IOException("Private LAN only");
             s.connect(new InetSocketAddress(addr,port),1800);s.setSoTimeout(1800);
             s.getOutputStream().write(("GET "+path+" HTTP/1.1\r\nHost: "+host+":"+port+"\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-            InputStream in=new BufferedInputStream(s.getInputStream());
+            // Bound the entire response, not just each individual socket read.
+            final long deadline=android.os.SystemClock.elapsedRealtime()+3000;
+            InputStream in=new BufferedInputStream(new FilterInputStream(s.getInputStream()){
+                private void check()throws IOException{
+                    long remaining=deadline-android.os.SystemClock.elapsedRealtime();
+                    if(stopped||remaining<=0)throw new SocketTimeoutException("Media deadline");
+                    s.setSoTimeout((int)Math.min(1800,remaining));
+                }
+                @Override public int read()throws IOException{check();return super.read();}
+                @Override public int read(byte[] b,int off,int len)throws IOException{check();return super.read(b,off,len);}
+            });
             String status=line(in);
             if(status.startsWith("HTTP/1.1 403 ")&&conditional&&digest!=null){
                 conditional=false;throw new UnsupportedOperationException("Legacy media server");
